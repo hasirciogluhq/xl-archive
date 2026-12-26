@@ -10,6 +10,13 @@ define RECORD = 10240               // GNU tar pads an archive to this multiple
 define MOST_OCTAL_SIZE = 8589934591 // what eleven octal digits hold
 define MODE_LINK = 511
 
+fn isAscii(text: str) -> bool {
+    for c in text {
+        if c >= 128 { return false }
+    }
+    return true
+}
+
 /// Call `finish` after the last entry. Every file must get exactly the size it was begun with.
 export class TarWriter {
     sink: ByteSink
@@ -60,10 +67,12 @@ export class TarWriter {
                 short = full[0..100]
             }
         }
+        // The header fields have no encoding, and readers take them for the code page of their system; pax is UTF-8.
+        if extended.length() == 0 && !isAscii(full) { addPax(&extended, "path", full) }
         local target: str = link
-        if link.len > 100 {
+        if link.len > 100 || !isAscii(link) {
             addPax(&extended, "linkpath", link)
-            target = link[0..100]
+            if link.len > 100 { target = link[0..100] }
         }
         local fieldSize: u64 = size
         if size > MOST_OCTAL_SIZE {
