@@ -1,0 +1,123 @@
+// The numbers of the ZIP format that the reader and the writer share (PKWARE APPNOTE.TXT), the DOS time and the
+// code page of old names.
+from "std/str/string" import String
+from "std/testing/assert" import assert
+
+export define SIG_LOCAL = 0x04034b50
+export define SIG_DESCRIPTOR = 0x08074b50
+export define SIG_CENTRAL = 0x02014b50
+export define SIG_END = 0x06054b50
+export define SIG_END64 = 0x06064b50
+export define SIG_LOCATOR64 = 0x07064b50
+export define LOCAL_SIZE = 30
+export define CENTRAL_SIZE = 46
+export define END_SIZE = 22
+export define END64_SIZE = 56
+export define LOCATOR64_SIZE = 20
+export define FULL16 = 0xffff          // "the real value is in the ZIP64 record"
+export define FULL32 = 0xffffffff
+export define EXTRA_ZIP64 = 1
+export define EXTRA_TIMES = 0x5455     // Info-ZIP extended timestamp, UTC
+export define FLAG_ENCRYPTED = 1
+export define FLAG_DESCRIPTOR = 8
+export define FLAG_STRONG = 0x40
+export define FLAG_UTF8 = 0x800
+export define METHOD_STORED = 0
+export define METHOD_DEFLATE = 8
+export define HOST_UNIX = 3
+export define HOST_MACOS = 19
+export define TYPE_MASK = 61440        // S_IFMT and its values, in the high half of the external attributes
+export define TYPE_FILE = 32768
+export define TYPE_DIR = 16384
+export define TYPE_LINK = 40960
+export define DOS_DIRECTORY = 16
+
+define DAY = 86400
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar
+/// (https://howardhinnant.github.io/date_algorithms.html).
+fn daysOf(year: i64, month: i64, day: i64) -> i64 {
+    local y: i64 = month <= 2 ? year - 1 : year
+    local era: i64 = y / 400
+    local yoe: i64 = y - era * 400
+    local doy: i64 = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Seconds since 1970 of a DOS date and time, which have no zone; they are taken as UTC.
+export fn fromDosTime(date: u32, time: u32) -> i64 {
+    local year: i64 = 1980 + (date >> 9) as i64
+    local month: i64 = ((date >> 5) & 15) as i64
+    local day: i64 = (date & 31) as i64
+    if month < 1 || month > 12 || day < 1 { return 0 }
+    local clock: i64 = (time >> 11) as i64 * 3600 + ((time >> 5) & 63) as i64 * 60 + (time & 31) as i64 * 2
+    return daysOf(year, month, day) * DAY + clock
+}
+
+/// The DOS date and time of `seconds`, within the years 1980 to 2107 that they hold.
+export fn toDosTime(seconds: i64) -> (u32, u32) {
+    local first: i64 = daysOf(1980, 1, 1) * DAY
+    local last: i64 = daysOf(2108, 1, 1) * DAY - 2
+    local at: i64 = seconds < first ? first : seconds > last ? last : seconds
+    local days: i64 = at / DAY
+    local rest: i64 = at % DAY
+    local z: i64 = days + 719468
+    local era: i64 = z / 146097
+    local doe: i64 = z - era * 146097
+    local yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    local doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    local mp: i64 = (5 * doy + 2) / 153
+    local day: i64 = doy - (153 * mp + 2) / 5 + 1
+    local month: i64 = mp < 10 ? mp + 3 : mp - 9
+    local year: i64 = yoe + era * 400 + (month <= 2 ? 1 : 0)
+    local date: u32 = ((year - 1980) as u32 << 9) | (month as u32 << 5) | day as u32
+    local time: u32 = ((rest / 3600) as u32 << 11) | ((rest / 60 % 60) as u32 << 5) | (rest % 60 / 2) as u32
+    return (date, time)
+}
+
+// Code page 437 from 0x80 on, as code points (APPNOTE appendix D).
+global CP437: [u16; 128] = [199, 252, 233, 226, 228, 224, 229, 231, 234, 235, 232, 239, 238, 236, 196, 197,
+    201, 230, 198, 244, 246, 242, 251, 249, 255, 214, 220, 162, 163, 165, 8359, 402,
+    225, 237, 243, 250, 241, 209, 170, 186, 191, 8976, 172, 189, 188, 161, 171, 187,
+    9617, 9618, 9619, 9474, 9508, 9569, 9570, 9558, 9557, 9571, 9553, 9559, 9565, 9564, 9563, 9488,
+    9492, 9524, 9516, 9500, 9472, 9532, 9566, 9567, 9562, 9556, 9577, 9574, 9568, 9552, 9580, 9575,
+    9576, 9572, 9573, 9561, 9560, 9554, 9555, 9579, 9578, 9496, 9484, 9608, 9604, 9612, 9616, 9600,
+    945, 223, 915, 960, 931, 963, 181, 964, 934, 920, 937, 948, 8734, 966, 949, 8745,
+    8801, 177, 8805, 8804, 8992, 8993, 247, 8776, 176, 8729, 183, 8730, 8319, 178, 9632, 160]
+
+/// A name in code page 437 as UTF-8.
+export fn fromCp437(name: *String) -> String {
+    local out = String()
+    for c in name.asStr() {
+        if c < 128 {
+            out.push(c)
+            continue
+        }
+        local point: u32 = CP437[(c - 128) as usize] as u32
+        if point < 0x800 {
+            out.push((0xc0 | (point >> 6)) as u8)
+        } else {
+            out.push((0xe0 | (point >> 12)) as u8)
+            out.push((0x80 | ((point >> 6) & 63)) as u8)
+        }
+        out.push((0x80 | (point & 63)) as u8)
+    }
+    return out
+}
+
+#if test
+@test fn dosTimesComeBackToTheSecondPair() {
+    for seconds in [315532800 as i64, 951782400, 1700000000, 4354819198] {
+        local (date, time) = toDosTime(*seconds)
+        assert!(fromDosTime(date, time) == *seconds)
+    }
+    local (date, time) = toDosTime(0)
+    assert!(fromDosTime(date, time) == 315532800)
+    assert!(fromDosTime(0, 0) == 0)
+}
+
+@test fn oldNamesBecomeUtf8() {
+    local name = String("a\x81\x9b\xb0")
+    assert!(fromCp437(&name).equals("a\xc3\xbc\xc2\xa2\xe2\x96\x91"))
+}
+#endif

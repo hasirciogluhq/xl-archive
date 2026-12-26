@@ -1,0 +1,130 @@
+// Entry names and link targets checked before anything touches the disk. An archive is untrusted input. Pure text.
+from "std/str/string" import String, split
+from "std/collections/option" import Option
+from "std/testing/assert" import assert
+
+define MOST_DEPTH = 128         // segments; deeper trees are a way to exhaust a system (CVE-2024-28863)
+define MOST_SEGMENT = 255       // bytes, what most file systems take
+define MOST_PATH = 4096
+
+/// The relative path that `name` stands for, with `.` and empty segments dropped; empty for the archive root. `None` for
+/// a name that is absolute, has a `..` segment or a NUL, or is too deep or long. With `windowsNames` also for a
+/// backslash, a drive letter and anything Windows cannot keep as a file name.
+export fn cleanPath(name: *String, windowsNames: bool) -> Option<String> {
+    local clean = String()
+    if name.length() > MOST_PATH || name.startsWith("/") || name.contains("\0") { return Option.None }
+    local depth: usize = 0
+    local parts = split(name.asStr(), "/")
+    for part in parts {
+        if part.length() == 0 || part.equals(".") { continue }
+        if part.equals("..") || part.length() > MOST_SEGMENT { return Option.None }
+        if windowsNames && !fitsWindows(part) { return Option.None }
+        depth += 1
+        if clean.length() > 0 { clean.push(b'/') }
+        clean.append(part)
+    }
+    if depth > MOST_DEPTH { return Option.None }
+    return Option.Some(clean)
+}
+
+/// True when the symbolic link at the clean path `link` with the text `target` cannot lead out of the destination:
+/// the target is relative, climbs only at its start and no higher than the link lies, and every other segment is a
+/// safe name. Links are followed by the system one segment at a time, so a `..` after a name could climb out of the
+/// directory another link leads to; this rule holds for any chain of such links.
+export fn linkStaysInside(link: *String, target: *String, windowsNames: bool) -> bool {
+    if target.length() == 0 || target.length() > MOST_PATH || target.startsWith("/") || target.contains("\0") { return false }
+    local above: usize = split(link.asStr(), "/").length() - 1
+    local down: bool = false
+    local parts = split(target.asStr(), "/")
+    for part in parts {
+        if part.length() == 0 || part.equals(".") { continue }
+        if part.equals("..") {
+            if down || above == 0 { return false }
+            above -= 1
+            continue
+        }
+        down = true
+        if windowsNames && !fitsWindows(part) { return false }
+    }
+    return true
+}
+
+/// False for a segment that Windows changes, refuses or takes for a device
+/// (https://learn.microsoft.com/windows/win32/fileio/naming-a-file).
+fn fitsWindows(part: *String) -> bool {
+    for c in part.asStr() {
+        if c < 32 { return false }
+        switch c {
+            case b'\\', b':', b'<', b'>', b'"', b'|', b'?', b'*' { return false }
+            default { }
+        }
+    }
+    local last: u8 = part.at(part.length() - 1)
+    if last == b'.' || last == b' ' { return false }
+    local dot: i64 = part.find(".")
+    local end: usize = dot < 0 ? part.length() : dot as usize
+    while end > 0 && part.at(end - 1) == b' ' { end -= 1 }
+    local stem = part.slice(0, end).toLowerAscii()
+    return !isDevice(&stem)
+}
+
+fn isDevice(stem: *String) -> bool {
+    switch stem.asStr() {
+        case "con", "prn", "aux", "nul", "conin$", "conout$" { return true }
+        default { }
+    }
+    if !stem.startsWith("com") && !stem.startsWith("lpt") { return false }
+    if stem.length() == 4 { return stem.at(3) >= b'0' && stem.at(3) <= b'9' }
+    // The superscript digits one, two and three in UTF-8.
+    return stem.length() == 5 && stem.at(3) == 0xc2 && (stem.at(4) == 0xb9 || stem.at(4) == 0xb2 || stem.at(4) == 0xb3)
+}
+
+#if test
+fn cleaned(name: str, windows: bool) -> String {
+    local text = String(name)
+    switch cleanPath(&text, windows) {
+        case Option.Some(path) { return path.clone() }
+        case Option.None { return String("!") }
+    }
+}
+
+@test fn namesThatStayInsideAreCleaned() {
+    assert!(cleaned("a/b", true).equals("a/b"))
+    assert!(cleaned("./a//b/", true).equals("a/b"))
+    assert!(cleaned("./", true).equals("") && cleaned(".", true).equals(""))
+    assert!(cleaned("com10/nullable/.hidden", true).equals("com10/nullable/.hidden"))
+}
+
+@test fn namesThatLeaveOrConfuseAreRefused() {
+    for name in ["/a", "..", "../a", "a/../../b", "a/..", "a\0b"] {
+        assert!(cleaned(*name, true).equals("!"))
+        assert!(cleaned(*name, false).equals("!"))
+    }
+    for name in ["a\\b", "C:/a", "c:a", "a/CON", "nul.txt", "Com1", "lpt9.a.b", "aux ", "a.", "b ", "x?y", "a\x01",
+        "com\xc2\xb9"] {
+        assert!(cleaned(*name, true).equals("!"))
+    }
+    assert!(cleaned("a\\b/c:d/aux.h", false).equals("a\\b/c:d/aux.h"))
+}
+
+@test fn veryDeepAndVeryLongNamesAreRefused() {
+    local deep = String()
+    for i in 0..129 { deep.append("a/") }
+    assert!(cleanPath(&deep, true).isNone())
+    local long = String(256, b'a')
+    assert!(cleanPath(&long, true).isNone())
+}
+
+fn stays(link: str, target: str) -> bool {
+    local a = String(link)
+    local b = String(target)
+    return linkStaysInside(&a, &b, true)
+}
+
+@test fn linkTargetsMayClimbOnlyAsHighAsTheLinkLies() {
+    assert!(stays("a", "b") && stays("a/b", "../c") && stays("a/b/c", "../../d/e"))
+    assert!(!stays("a", "..") && !stays("a/b", "../..") && !stays("a", "/etc/passwd") && !stays("a", ""))
+    // `b/..` is safe only when `b` is no link, so it is refused.
+    assert!(!stays("a/b", "c/../d") && !stays("a", "x/.."))
+}
+#endif

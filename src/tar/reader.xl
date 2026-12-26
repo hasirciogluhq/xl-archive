@@ -1,0 +1,191 @@
+// Reading a tar archive front to back: one entry, then its data, then the next. Nothing but the current header and
+// the data asked for is held.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "../entry" import Entry, EntryKind, ArchiveError
+from "../stream" import ByteSource, ByteSink
+from "header" import BLOCK, readNumber, readText, checksumMatches, isZeroBlock, readPax, Pending
+
+define CHUNK = 65536
+define MOST_EXTENDED = 1048576      // bytes of one pax or long-name header (CVE-2022-2879 in Go had no bound)
+
+export class TarReader {
+    source: ByteSource
+    block: String           // the header or data block being read
+    entry: Entry
+    left: u64               // data of the current entry not yet read
+    padding: usize          // and the zeros after it
+    ended: bool
+
+    fn init(self, source: ByteSource) {
+        self.source = source
+        self.entry = Entry()
+        self.left = 0
+        self.padding = 0
+        self.ended = false
+    }
+
+    /// Appends exactly `n` bytes to `out`.
+    fn fill(self, out: *String, n: usize) -> Result<bool, ArchiveError> {
+        local done: usize = 0
+        while done < n {
+            local got = self.source.read(out, n - done)?
+            if got == 0 { return Result.Err(ArchiveError.Truncated) }
+            done += got
+        }
+        return Result.Ok(true)
+    }
+
+    fn discard(self, n: u64) -> Result<bool, ArchiveError> {
+        local rest: u64 = n
+        while rest > 0 {
+            self.block.clear()
+            local take: usize = rest > CHUNK ? CHUNK : rest as usize
+            self.fill(&self.block, take)?
+            rest -= take as u64
+        }
+        return Result.Ok(true)
+    }
+
+    /// The next entry, or `None` after the end mark. What was not read of the last entry is passed over. An archive
+    /// that stops without an end mark is `Truncated`. The entry is valid until the next call.
+    fn next(self) -> Result<Option<*Entry>, ArchiveError> {
+        if self.ended { return Result.Ok(Option.None) }
+        self.discard(self.left + self.padding as u64)?
+        self.left = 0
+        self.padding = 0
+        local pending = Pending()
+        local extended: bool = false
+        while true {
+            self.block.clear()
+            self.fill(&self.block, BLOCK)?
+            if isZeroBlock(&self.block) {
+                if extended { return Result.Err(ArchiveError.Corrupt) }
+                self.ended = true
+                return Result.Ok(Option.None)
+            }
+            if !checksumMatches(&self.block) { return Result.Err(ArchiveError.Checksum) }
+            local size: u64 = 0
+            switch readNumber(&self.block, 124, 12) {
+                case Option.Some(n) { size = n }
+                case Option.None { return Result.Err(ArchiveError.Corrupt) }
+            }
+            local kind: u8 = self.block.at(156)
+            if kind != b'x' && kind != b'g' && kind != b'L' && kind != b'K' {
+                self.describe(kind, size, &pending)?
+                return Result.Ok(Option.Some(&self.entry))
+            }
+            if size > MOST_EXTENDED { return Result.Err(ArchiveError.Limit) }
+            local body = String()
+            self.fill(&body, size as usize)?
+            self.discard(paddingOf(size) as u64)?
+            if kind == b'x' {
+                readPax(&body, &pending)?
+                extended = true
+            } else if kind == b'L' {
+                pending.path = readText(&body, 0, body.length())
+                extended = true
+            } else if kind == b'K' {
+                pending.linkPath = readText(&body, 0, body.length())
+                extended = true
+            }
+            // A global header (`g`) sets defaults for the whole archive; none of them is taken.
+        }
+        return Result.Err(ArchiveError.Corrupt)
+    }
+
+    /// Fills `entry` from the header in `block` and what the headers before it said.
+    fn describe(self, kind: u8, headerSize: u64, pending: *Pending) -> Result<bool, ArchiveError> {
+        // A sparse file holds less than its size says; taking it as a plain file would write wrong contents.
+        if kind == b'S' || pending.sparse { return Result.Err(ArchiveError.Unsupported) }
+        local h: *String = &self.block
+        local e = Entry()
+        e.name = readText(h, 0, 100)
+        // The prefix field of POSIX ustar; GNU's "ustar " keeps other things there.
+        if h.asStr()[257..263] == "ustar\0" && h.at(345) != 0 {
+            local joined = readText(h, 345, 155)
+            joined.push(b'/')
+            joined.append(&e.name)
+            e.name = joined
+        }
+        e.linkName = readText(h, 157, 100)
+        switch readNumber(h, 100, 8) {
+            case Option.Some(mode) { e.mode = (mode & 4095) as u32 }
+            case Option.None { return Result.Err(ArchiveError.Corrupt) }
+        }
+        switch readNumber(h, 136, 12) {
+            case Option.Some(time) { e.mtime = time as i64 }
+            case Option.None { }
+        }
+        if pending.path.length() > 0 { e.name = pending.path.clone() }
+        if pending.linkPath.length() > 0 { e.linkName = pending.linkPath.clone() }
+        switch pending.mtime {
+            case Option.Some(time) { e.mtime = time }
+            case Option.None { }
+        }
+        // The size of a pax header wins everywhere, so that data is never read as the next header (CVE-2025-62518).
+        local size: u64 = headerSize
+        switch pending.size {
+            case Option.Some(n) { size = n }
+            case Option.None { }
+        }
+        switch kind {
+            case 0, b'0', b'7' { e.kind = e.name.endsWith("/") ? EntryKind.Dir : EntryKind.File }
+            case b'1' { e.kind = EntryKind.Hardlink }
+            case b'2' { e.kind = EntryKind.Symlink }
+            case b'5' { e.kind = EntryKind.Dir }
+            default { e.kind = EntryKind.Other }
+        }
+        // Links, directories and devices have no data, whatever their size field says.
+        if kind == b'1' || kind == b'2' || kind == b'3' || kind == b'4' || kind == b'5' || kind == b'6' { size = 0 }
+        if size > 0x7ffffffffffffe00 { return Result.Err(ArchiveError.Corrupt) }
+        e.size = e.kind == EntryKind.File ? size : 0
+        self.left = size
+        self.padding = paddingOf(size)
+        self.entry = e
+        return Result.Ok(true)
+    }
+
+    /// Appends up to `max` bytes of the current entry's data to `out`; 0 when all of it has been read.
+    fn read(self, out: *String, max: usize) -> Result<usize, ArchiveError> {
+        local n: usize = self.left > max as u64 ? max : self.left as usize
+        if n == 0 { return Result.Ok(0) }
+        local got = self.source.read(out, n)?
+        if got == 0 { return Result.Err(ArchiveError.Truncated) }
+        self.left -= got as u64
+        return Result.Ok(got)
+    }
+
+    /// Gives the rest of the current entry's data to `sink`.
+    fn copyTo(self, sink: ByteSink) -> Result<bool, ArchiveError> {
+        local data = String()
+        while true {
+            data.clear()
+            if self.read(&data, CHUNK)? == 0 { break }
+            sink.write(data.asStr())?
+        }
+        return Result.Ok(true)
+    }
+
+    /// The data of the current entry, when it is at most `limit` bytes.
+    fn contents(self, limit: usize) -> Result<String, ArchiveError> {
+        if self.left > limit as u64 { return Result.Err(ArchiveError.Limit) }
+        local out = String()
+        while self.read(&out, CHUNK)? > 0 { }
+        return Result.Ok(out)
+    }
+
+    /// Reads the source to its end after the end mark, so that the checks a compressed stream makes there are made.
+    fn drain(self) -> Result<bool, ArchiveError> {
+        while true {
+            self.block.clear()
+            if self.source.read(&self.block, CHUNK)? == 0 { break }
+        }
+        return Result.Ok(true)
+    }
+}
+
+fn paddingOf(size: u64) -> usize {
+    return ((BLOCK - (size % BLOCK) as usize) % BLOCK)
+}

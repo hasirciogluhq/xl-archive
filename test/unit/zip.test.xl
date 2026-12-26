@@ -1,0 +1,210 @@
+// The ZIP reader against what the writer makes and against broken and hostile archives.
+from "std/testing/assert" import assert
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/encoding/endian" import readLe, putLe
+from "../../src/index" import ZipReader, ZipWriter, MemorySource, StringSink, ArchiveError, EntryKind
+from "support" import noise
+
+fn sample() -> String {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = ZipWriter(sink, 6)
+    local dir = String("d")
+    writer.addDir(&dir, 493, 1700000001)
+    local packed = String("d/packed")
+    local text = String(3000, b'a')
+    writer.addFile(&packed, &text, 420, 1700000001)
+    local stored = String("d/st\xc3\xb6red")
+    local raw = noise(400, 5)
+    writer.addFile(&stored, &raw, 493, 0)
+    local streamed = String("d/streamed")
+    writer.beginFile(&streamed, 6000, 420, 1700000001)
+    for i in 0..2 { writer.write(text.asStr()) }
+    writer.endFile()
+    local link = String("d/link")
+    local target = String("packed")
+    writer.addSymlink(&link, &target, 0)
+    assert!(writer.finish().isOk())
+    return out
+}
+
+/// Loads `archive` and reads every entry.
+fn readAll(archive: *String) -> Result<usize, ArchiveError> {
+    local source = MemorySource(archive)
+    local reader = ZipReader(source)
+    reader.load(100)?
+    for i in 0..reader.length() { reader.contents(i, 1048576)? }
+    return Result.Ok(reader.length())
+}
+
+@test fn whatIsWrittenIsRead() {
+    local archive = sample()
+    local source = MemorySource(&archive)
+    local reader = ZipReader(source)
+    assert!(reader.load(5).unwrap() == 5)
+    local dir = &reader.get(0).entry
+    assert!(dir.kind == EntryKind.Dir && dir.name.equals("d/") && dir.mode == 493 && dir.mtime == 1700000001)
+    assert!(reader.get(1).method == 8 && reader.get(2).method == 0)
+    assert!(reader.get(2).entry.name.equals("d/st\xc3\xb6red") && reader.get(2).entry.mode == 493)
+    local text = String(3000, b'a')
+    local got = reader.contents(1, 3000).unwrap()
+    assert!(got.equals(&text))
+    local raw = noise(400, 5)
+    local stored = reader.contents(2, 400).unwrap()
+    assert!(stored.equals(&raw))
+    assert!(reader.contents(3, 6000).unwrap().length() == 6000)
+    assert!(reader.get(4).entry.kind == EntryKind.Symlink && reader.get(4).entry.linkName.equals("packed"))
+    assert!(reader.contents(1, 2999).unwrapErr() == ArchiveError.Limit)
+}
+
+@test fn everyCutArchiveIsRefused() {
+    local archive = sample()
+    for n in 0..archive.length() {
+        local cut = archive.slice(0, n)
+        assert!(readAll(&cut).isErr())
+    }
+}
+
+@test fn damagedAndRandomInputNeverPanics() {
+    local archive = sample()
+    for seed in 1..600 {
+        local bad = archive.clone()
+        local where = noise(12, seed as u64)
+        for i in 0 as usize..1 + (seed % 4) as usize {
+            local at: usize = (where.at(i * 3) as usize * 256 + where.at(i * 3 + 1) as usize) % bad.length()
+            bad.ptr[at] = where.at(i * 3 + 2)
+        }
+        readAll(&bad)
+        local random = noise(512, seed as u64)
+        assert!(readAll(&random).isErr())
+    }
+}
+
+/// The offset of the `n`th central record.
+fn central(archive: *String, n: usize) -> usize {
+    local at: usize = readLe(archive, archive.length() - 6, 4).unwrap() as usize
+    for i in 0..n {
+        local record: usize = at
+        at += 46
+        for field in [28 as usize, 30, 32] { at += readLe(archive, record + *field, 2).unwrap() as usize }
+    }
+    return at
+}
+
+fn put(archive: *String, at: usize, value: u64, width: usize) {
+    local bytes = String()
+    putLe(&bytes, value, width)
+    for i in 0..width { archive.ptr[at + i] = bytes.at(i) }
+}
+
+fn two() -> String {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = ZipWriter(sink, 0)
+    local a = String("a")
+    local b = String("b")
+    local data = String("same data")
+    writer.addFile(&a, &data, 420, 0)
+    writer.addFile(&b, &data, 420, 0)
+    writer.finish()
+    return out
+}
+
+/// Two names on one piece of data: how a small archive claims to hold a huge one (CVE-2019-13232, CVE-2024-0450).
+@test fn entriesThatShareDataAreRefused() {
+    local archive = two()
+    assert!(readAll(&archive).isOk())
+    // The second record points at the first local header, which then has the wrong name.
+    put(&archive, central(&archive, 1) + 42, 0, 4)
+    assert!(readAll(&archive).unwrapErr() == ArchiveError.Corrupt)
+
+}
+
+/// The same name twice on one header: only the overlap tells.
+@test fn oneHeaderForTwoRecordsIsRefused() {
+    local same = two()
+    local second = central(&same, 1)
+    same.ptr[second + 46] = b'a'
+    put(&same, second + 42, 0, 4)
+    assert!(readAll(&same).unwrapErr() == ArchiveError.Corrupt)
+}
+
+@test fn aLocalHeaderThatDisagreesIsRefused() {
+    local archive = two()
+    archive.ptr[30] = b'z'
+    assert!(readAll(&archive).unwrapErr() == ArchiveError.Corrupt)
+}
+
+/// Readers that look for the end record in other ways see other archives (CVE-2024-24789).
+@test fn bytesAfterTheCommentAndBeforeTheArchiveAreRefused() {
+    local after = two()
+    after.push(b'x')
+    assert!(readAll(&after).isErr())
+    local comment = two()
+    put(&comment, comment.length() - 2, 1, 2)
+    assert!(readAll(&comment).isErr())
+    local before = String("stub")
+    local archive = two()
+    before.append(&archive)
+    assert!(readAll(&before).isErr())
+}
+
+@test fn aCountOrSizeThatDoesNotFitTheDirectoryIsRefused() {
+    local more = two()
+    put(&more, more.length() - 14, 3, 2)
+    put(&more, more.length() - 12, 3, 2)
+    assert!(readAll(&more).isErr())
+    local many = two()
+    local source = MemorySource(&many)
+    local reader = ZipReader(source)
+    assert!(reader.load(1).unwrapErr() == ArchiveError.Limit)
+}
+
+@test fn wrongSizesAndChecksumsAreRefused() {
+    local crc = two()
+    put(&crc, central(&crc, 0) + 16, 1, 4)
+    assert!(readAll(&crc).unwrapErr() == ArchiveError.Checksum)
+
+    // A declared size below what the stream holds stops the decoder at that size.
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = ZipWriter(sink, 9)
+    local name = String("bomb")
+    local data = String(100000, 0 as u8)
+    writer.addFile(&name, &data, 420, 0)
+    writer.finish()
+    put(&out, central(&out, 0) + 24, 10, 4)
+    assert!(readAll(&out).unwrapErr() == ArchiveError.Limit)
+}
+
+@test fn encryptionAndOtherMethodsAreUnsupported() {
+    local locked = two()
+    put(&locked, central(&locked, 0) + 8, 1, 2)
+    assert!(readAll(&locked).unwrapErr() == ArchiveError.Unsupported)
+    local bzip = two()
+    put(&bzip, central(&bzip, 0) + 10, 12, 2)
+    put(&bzip, 8, 12, 2)
+    assert!(readAll(&bzip).unwrapErr() == ArchiveError.Unsupported)
+}
+
+@test fn moreEntriesThanZip32HoldsUseZip64() {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = ZipWriter(sink, 0)
+    local empty = String()
+    for i in 0..65540 {
+        local name = String()
+        name.push(b'a' + (i / 4096) as u8)
+        name.push(b'a' + (i / 256 % 16) as u8)
+        name.push(b'a' + (i / 16 % 16) as u8)
+        name.push(b'a' + (i % 16) as u8)
+        writer.addFile(&name, &empty, 420, 0)
+    }
+    assert!(writer.finish().isOk())
+    local source = MemorySource(&out)
+    local reader = ZipReader(source)
+    assert!(reader.load(100000).unwrap() == 65540)
+    // 65539 = 16 * 4096 + 3
+    assert!(reader.get(65539).entry.name.equals("qaad"))
+}

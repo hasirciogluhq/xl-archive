@@ -1,0 +1,173 @@
+// The one-call functions, on the streaming readers, writers and extractor. A `path` form keeps the archive on disk
+// and holds only a piece of it in memory.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "entry" import Entry, EntryKind, ArchiveError
+from "stream" import ByteSource, RandomSource, ByteSink, MemorySource, FileStream, StringSink, GzipSource, GzipSink
+from "extract" import Extractor, ExtractOptions
+from "tar/reader" import TarReader
+from "tar/writer" import TarWriter
+from "zip/reader" import ZipReader, ZipEntry
+from "zip/writer" import ZipWriter
+from "tree" import addTree
+
+/// Extracts the entries that `reader` gives. With `dryRun`, only checks them: names, links, count and size.
+fn walk(reader: *TarReader, extractor: *Extractor, dryRun: bool) -> Result<usize, ArchiveError> {
+    local count: usize = 0
+    local size: u64 = 0
+    while true {
+        switch reader.next()? {
+            case Option.None { break }
+            case Option.Some(entry) {
+                count += 1
+                if dryRun {
+                    extractor.check(entry)?
+                    if count > extractor.options.maxEntries || entry.size > extractor.options.maxBytes - size {
+                        return Result.Err(ArchiveError.Limit)
+                    }
+                    size += entry.size
+                } else if extractor.begin(entry)? {
+                    reader.copyTo(extractor)?
+                    extractor.end()?
+                }
+            }
+        }
+    }
+    reader.drain()?
+    return Result.Ok(count)
+}
+
+fn tarFrom(source: ByteSource, extractor: *Extractor) -> Result<usize, ArchiveError> {
+    local reader = TarReader(source)
+    walk(&reader, extractor, false)?
+    return extractor.finish()
+}
+
+/// Extracts the tar archive `archive` into `dest` and gives the count of files written. The whole archive is checked
+/// first, so one with an unsafe name or link writes nothing.
+export fn extractTar(archive: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local extractor = Extractor(dest, options)
+    local first = MemorySource(archive)
+    local check = TarReader(first)
+    walk(&check, &extractor, true)?
+    local source = MemorySource(archive)
+    return tarFrom(source, &extractor)
+}
+
+/// The same for a gzipped tar archive. Every name is checked before anything is written, which decompresses twice.
+export fn extractTarGz(archive: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local extractor = Extractor(dest, options)
+    local first = MemorySource(archive)
+    local firstPlain = GzipSource(first, options.maxBytes, options.maxRatio)
+    local check = TarReader(firstPlain)
+    walk(&check, &extractor, true)?
+    local source = MemorySource(archive)
+    local plain = GzipSource(source, options.maxBytes, options.maxRatio)
+    return tarFrom(plain, &extractor)
+}
+
+/// Extracts the `.tar` or `.tar.gz` file at `path` as it is read. A refused entry stops it, after the entries before
+/// it: extract into a new directory and remove it on an error.
+export fn extractTarFile(path: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local head = FileStream()
+    if !head.openRead(path) { return Result.Err(ArchiveError.Io) }
+    local magic = String()
+    head.read(&magic, 2)?
+    local file = FileStream()
+    if !file.openRead(path) { return Result.Err(ArchiveError.Io) }
+    local extractor = Extractor(dest, options)
+    if magic.startsWith("\x1f\x8b") {
+        local plain = GzipSource(file, options.maxBytes, options.maxRatio)
+        return tarFrom(plain, &extractor)
+    }
+    return tarFrom(file, &extractor)
+}
+
+fn unzip(source: RandomSource, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local reader = ZipReader(source)
+    reader.load(options.maxEntries)?
+    local extractor = Extractor(dest, options)
+    // The directory names every entry, so all of them are checked before anything is written.
+    local size: u64 = 0
+    local packed: u64 = 0
+    for i in 0..reader.length() {
+        local item: *ZipEntry = reader.get(i)
+        extractor.check(&item.entry)?
+        if item.entry.size > options.maxBytes - size { return Result.Err(ArchiveError.Limit) }
+        size += item.entry.size
+        packed += item.packed
+    }
+    if options.maxRatio > 0 && size > 67108864 && size / options.maxRatio as u64 > packed {
+        return Result.Err(ArchiveError.Limit)
+    }
+    for i in 0..reader.length() {
+        if extractor.begin(&reader.get(i).entry)? {
+            reader.copyTo(i, extractor)?
+            extractor.end()?
+        }
+    }
+    return extractor.finish()
+}
+
+/// Extracts the ZIP archive `archive` into `dest` and gives the count of files written.
+export fn extractZip(archive: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local source = MemorySource(archive)
+    return unzip(source, dest, options)
+}
+
+/// The same for the ZIP file at `path`, which stays on disk.
+export fn extractZipFile(path: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local file = FileStream()
+    if !file.openRead(path) { return Result.Err(ArchiveError.Io) }
+    return unzip(file, dest, options)
+}
+
+/// Extracts an archive of any of the three forms, told apart by its first bytes: ZIP, gzipped tar, else tar.
+export fn extract(archive: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    if archive.startsWith("PK") { return extractZip(archive, dest, options) }
+    if archive.startsWith("\x1f\x8b") { return extractTarGz(archive, dest, options) }
+    return extractTar(archive, dest, options)
+}
+
+/// The same for the file at `path`, which stays on disk, as `extractZipFile` and `extractTarFile` do.
+export fn extractFile(path: *String, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local head = FileStream()
+    if !head.openRead(path) { return Result.Err(ArchiveError.Io) }
+    local magic = String()
+    head.read(&magic, 2)?
+    if magic.equals("PK") { return extractZipFile(path, dest, options) }
+    return extractTarFile(path, dest, options)
+}
+
+/// A tar archive of everything under `dir`.
+export fn createTar(dir: *String) -> Result<String, ArchiveError> {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = TarWriter(sink)
+    addTree(writer, dir)?
+    writer.finish()?
+    return Result.Ok(out)
+}
+
+/// A gzipped tar archive of everything under `dir`.
+export fn createTarGz(dir: *String, level: i32) -> Result<String, ArchiveError> {
+    local out = String()
+    local sink = StringSink(&out)
+    local gzip = GzipSink(sink, level)
+    local writer = TarWriter(gzip)
+    addTree(writer, dir)?
+    writer.finish()?
+    gzip.finish()?
+    return Result.Ok(out)
+}
+
+/// A ZIP archive of everything under `dir`.
+export fn createZip(dir: *String, level: i32) -> Result<String, ArchiveError> {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = ZipWriter(sink, level)
+    addTree(writer, dir)?
+    writer.finish()?
+    return Result.Ok(out)
+}

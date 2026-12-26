@@ -1,0 +1,320 @@
+// Writing entries under one directory. This is the only code of the package that creates files for an archive, so
+// every rule that keeps it inside the directory is here or in `names`.
+from "std/str/string" import String, split
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/collections/vec" import Vec
+from "std/collections/hashmap" import HashMap
+from "std/io/files" import makeDirAll, makeDir, isDir, exists, removeFile, chmod, setTimes, symlink
+from "disk/file" import createNew, isLink
+from "entry" import Entry, EntryKind, ArchiveError
+from "stream" import ByteSink, ByteSource, FileStream
+from "names" import cleanPath, linkStaysInside
+
+define CHUNK = 65536
+define MODE_BITS = 511          // 0777: setuid, setgid and sticky are never applied
+define OTHERS_WRITE = 18        // 0022
+define OWNER_FILE = 384         // 0600
+define OWNER_DIR = 448          // 0700
+define PLAIN_FILE = 420         // 0644
+define MOST_TIME = 253402300799 // the last second of the year 9999
+
+/// What to do with the symbolic and hard links of an archive. A link that leaves the destination is never made.
+export enum Links: u8 {
+    Make        // make those that stay inside, refuse the archive for one that does not
+    Skip        // make none
+    Refuse      // refuse an archive that has one
+}
+
+/// How an archive is extracted. `extractOptions` gives the defaults.
+export struct ExtractOptions {
+    maxBytes: u64           // of all files together
+    maxEntries: usize
+    maxRatio: u32           // of unpacked to packed, checked from 64 MiB on; 0: no check
+    links: Links
+    overwrite: bool         // replace files that are already there
+    windowsNames: bool      // refuse names Windows cannot keep, on every system; on Windows they are always refused
+    keepModes: bool
+    keepTimes: bool
+}
+
+/// The defaults: 4 GiB, 100000 entries, a ratio of 200, safe links made, nothing overwritten.
+export fn extractOptions() -> ExtractOptions {
+    return ExtractOptions { maxBytes: 4294967296, maxEntries: 100000, maxRatio: 200, links: Links.Make,
+        overwrite: false, windowsNames: true, keepModes: true, keepTimes: true }
+}
+
+/// What two names that mean the same file have in common.
+fn keyOf(path: *String) -> String {
+#if os == "linux"
+    return path.clone()
+#else
+    return path.toLowerAscii()
+#endif
+}
+
+/// Extracts entries into a directory: `begin` each, give the data of those it asks for with `write` and `end`, and
+/// `finish` once. Links are made by `finish`, after every file, so no file is ever written through one.
+export class Extractor {
+    dest: String
+    options: ExtractOptions
+    taken: HashMap<String, EntryKind>   // what the archive has put where
+    directories: Vec<Entry>             // `name` is the full path; modes and times are set at the end
+    links: Vec<Entry>                   // `name` is the clean path
+    file: FileStream
+    current: Entry                      // the file being written, `name` its full path
+    bytes: u64
+    entries: usize
+    files: usize
+    ready: bool
+
+    fn init(self, dest: *String, options: ExtractOptions) {
+        self.dest = dest.clone()
+        self.options = options
+#if os == "windows"
+        self.options.windowsNames = true
+#endif
+        self.file = FileStream()
+        self.current = Entry()
+        self.bytes = 0
+        self.entries = 0
+        self.files = 0
+        self.ready = false
+    }
+
+    /// The clean path of `entry`, when its name, kind and link target are acceptable. Changes nothing, so a whole
+    /// archive can be checked before anything is written.
+    fn check(self, entry: *Entry) -> Result<String, ArchiveError> {
+        local path = String()
+        switch cleanPath(&entry.name, self.options.windowsNames) {
+            case Option.Some(clean) { path = clean.clone() }
+            case Option.None { return Result.Err(ArchiveError.UnsafePath) }
+        }
+        if path.length() == 0 {
+            if entry.kind != EntryKind.Dir { return Result.Err(ArchiveError.UnsafePath) }
+            return Result.Ok(path)
+        }
+        if entry.kind == EntryKind.Symlink || entry.kind == EntryKind.Hardlink {
+            if self.options.links == Links.Refuse { return Result.Err(ArchiveError.UnsafeLink) }
+            if self.options.links == Links.Make {
+                if entry.kind == EntryKind.Symlink {
+                    if !linkStaysInside(&path, &entry.linkName, self.options.windowsNames) {
+                        return Result.Err(ArchiveError.UnsafeLink)
+                    }
+                } else if cleanPath(&entry.linkName, self.options.windowsNames).isNone() {
+                    return Result.Err(ArchiveError.UnsafeLink)
+                }
+            }
+        }
+        return Result.Ok(path)
+    }
+
+    fn fullPath(self, path: *String) -> String {
+        local full = self.dest.clone()
+        full.push(b'/')
+        full.append(path)
+        return full
+    }
+
+    /// Makes the directory of `path` under the destination and refuses to pass through a link or a file.
+    fn makeParents(self, path: *String, whole: bool) -> Result<bool, ArchiveError> {
+        local prefix = String()
+        local parts = split(path.asStr(), "/")
+        local count: usize = whole ? parts.length() : parts.length() - 1
+        for i in 0..count {
+            if i > 0 { prefix.push(b'/') }
+            prefix.append(parts.get(i))
+            local key = keyOf(&prefix)
+            switch self.taken.get(key.clone()) {
+                case Option.Some(kind) {
+                    if *kind == EntryKind.Symlink { return Result.Err(ArchiveError.UnsafeLink) }
+                    if *kind != EntryKind.Dir { return Result.Err(ArchiveError.Exists) }
+                }
+                // A directory another entry lies in is taken too: no later entry may be a file or a link there.
+                case Option.None { self.taken.put(key, EntryKind.Dir) }
+            }
+            local full = self.fullPath(&prefix)
+            if isLink(&full) { return Result.Err(ArchiveError.UnsafeLink) }
+            if !isDir(&full) {
+                if exists(&full) { return Result.Err(ArchiveError.Exists) }
+                if !makeDir(&full) && !isDir(&full) { return Result.Err(ArchiveError.Io) }
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Takes away what is at `full`, when it may be replaced.
+    fn clearPlace(self, full: *String) -> Result<bool, ArchiveError> {
+        local linked: bool = isLink(full)
+        if !linked && !exists(full) { return Result.Ok(true) }
+        if !self.options.overwrite { return Result.Err(linked ? ArchiveError.UnsafeLink : ArchiveError.Exists) }
+        if !removeFile(full) { return Result.Err(ArchiveError.Exists) }
+        return Result.Ok(true)
+    }
+
+    fn take(self, path: *String, kind: EntryKind) -> Result<bool, ArchiveError> {
+        local key = keyOf(path)
+        switch self.taken.get(key.clone()) {
+            case Option.Some(have) {
+                if kind != EntryKind.Dir || *have != EntryKind.Dir { return Result.Err(ArchiveError.Exists) }
+            }
+            case Option.None { self.taken.put(key, kind) }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Starts one entry. True when it is a file whose data must now be given with `write`, followed by `end`.
+    fn begin(self, entry: *Entry) -> Result<bool, ArchiveError> {
+        self.entries += 1
+        if self.entries > self.options.maxEntries { return Result.Err(ArchiveError.Limit) }
+        local path = self.check(entry)?
+        if !self.ready {
+            if !makeDirAll(&self.dest) { return Result.Err(ArchiveError.Io) }
+            self.ready = true
+        }
+        if path.length() == 0 { return Result.Ok(false) }
+        switch entry.kind {
+            case EntryKind.Dir {
+                self.makeParents(&path, true)?
+                self.take(&path, EntryKind.Dir)?
+                local made = entry.clone()
+                made.name = self.fullPath(&path)
+                self.directories.push(made)
+            }
+            case EntryKind.File {
+                if entry.size > self.options.maxBytes - self.bytes { return Result.Err(ArchiveError.Limit) }
+                self.makeParents(&path, false)?
+                self.take(&path, EntryKind.File)?
+                self.current = entry.clone()
+                self.current.name = self.fullPath(&path)
+                self.clearPlace(&self.current.name)?
+                self.file.fd = createNew(&self.current.name)
+                if self.file.fd < 0 { return Result.Err(ArchiveError.Io) }
+                return Result.Ok(true)
+            }
+            case EntryKind.Symlink, EntryKind.Hardlink {
+                if self.options.links == Links.Make {
+                    self.makeParents(&path, false)?
+                    self.take(&path, entry.kind)?
+                    local later = entry.clone()
+                    later.name = path
+                    self.links.push(later)
+                }
+            }
+            case EntryKind.Other { }
+        }
+        return Result.Ok(false)
+    }
+
+    /// Closes the file of the last `begin` and gives it its mode and time.
+    fn end(self) -> Result<bool, ArchiveError> {
+        self.file.close()
+        self.apply(&self.current, false)
+        self.files += 1
+        return Result.Ok(true)
+    }
+
+    // A system that cannot set a mode or a time keeps the file: it is not a failure of the archive.
+    fn apply(self, entry: *Entry, directory: bool) {
+        if self.options.keepModes {
+            local mode: u32 = entry.mode == 0 ? PLAIN_FILE : entry.mode & MODE_BITS & (MODE_BITS ^ OTHERS_WRITE)
+            if directory {
+                if entry.mode != 0 { chmod(&entry.name, mode | OWNER_DIR) }
+            } else {
+                chmod(&entry.name, mode | OWNER_FILE)
+            }
+        } else if !directory {
+            chmod(&entry.name, PLAIN_FILE)
+        }
+        if self.options.keepTimes && entry.mtime > 0 && entry.mtime <= MOST_TIME {
+            setTimes(&entry.name, entry.mtime, entry.mtime)
+        }
+    }
+
+    /// A hard link is made as a copy, of a file this archive has put there and nothing else.
+    fn copyLink(self, link: *Entry) -> Result<bool, ArchiveError> {
+        local wanted = String()
+        switch cleanPath(&link.linkName, self.options.windowsNames) {
+            case Option.Some(clean) { wanted = clean.clone() }
+            case Option.None { return Result.Err(ArchiveError.UnsafeLink) }
+        }
+        switch self.taken.get(keyOf(&wanted)) {
+            case Option.Some(kind) { if *kind != EntryKind.File { return Result.Err(ArchiveError.UnsafeLink) } }
+            case Option.None { return Result.Err(ArchiveError.UnsafeLink) }
+        }
+        local source = self.fullPath(&wanted)
+        local reader = FileStream()
+        if !reader.openRead(&source) { return Result.Err(ArchiveError.Io) }
+        local full = self.fullPath(&link.name)
+        self.clearPlace(&full)?
+        local writer = FileStream()
+        writer.fd = createNew(&full)
+        if writer.fd < 0 { return Result.Err(ArchiveError.Io) }
+        local data = String()
+        while true {
+            data.clear()
+            local n = reader.read(&data, CHUNK)?
+            if n == 0 { break }
+            if n as u64 > self.options.maxBytes - self.bytes { return Result.Err(ArchiveError.Limit) }
+            self.bytes += n as u64
+            writer.write(data.asStr())?
+        }
+        writer.close()
+        local made = link.clone()
+        made.name = full
+        self.apply(&made, false)
+        self.files += 1
+        return Result.Ok(true)
+    }
+
+    /// A link may lead through links of this archive, which stay inside; not through one that was there before.
+    fn makeSymlink(self, link: *Entry) -> Result<bool, ArchiveError> {
+        local prefix: Vec<String> = split(link.name.asStr(), "/")
+        prefix.pop()
+        local parts = split(link.linkName.asStr(), "/")
+        for part in parts {
+            if part.length() == 0 || part.equals(".") { continue }
+            if part.equals("..") {
+                prefix.pop()
+                continue
+            }
+            prefix.push(part.clone())
+            local path = String()
+            for p, i in prefix {
+                if i > 0 { path.push(b'/') }
+                path.append(p)
+            }
+            local full = self.fullPath(&path)
+            if isLink(&full) && !self.taken.containsKey(keyOf(&path)) { return Result.Err(ArchiveError.UnsafeLink) }
+        }
+        local full = self.fullPath(&link.name)
+        self.clearPlace(&full)?
+        if !symlink(&link.linkName, &full) { return Result.Err(ArchiveError.Io) }
+        return Result.Ok(true)
+    }
+
+    /// Makes the links and sets the modes and times of the directories. Gives the count of files written.
+    fn finish(self) -> Result<usize, ArchiveError> {
+        if !self.ready {
+            if !makeDirAll(&self.dest) { return Result.Err(ArchiveError.Io) }
+            self.ready = true
+        }
+        // Copies first: a symbolic link must not be on the way to a copied file.
+        for link in self.links {
+            if link.kind == EntryKind.Hardlink { self.copyLink(link)? }
+        }
+        for link in self.links {
+            if link.kind == EntryKind.Symlink { self.makeSymlink(link)? }
+        }
+        for directory in self.directories { self.apply(directory, true) }
+        return Result.Ok(self.files)
+    }
+}
+
+impl ByteSink for Extractor {
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        if data.len as u64 > self.options.maxBytes - self.bytes { return Result.Err(ArchiveError.Limit) }
+        self.bytes += data.len as u64
+        return self.file.write(data)
+    }
+}

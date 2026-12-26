@@ -1,0 +1,140 @@
+// Writing a tar archive entry by entry into a sink: ustar, with a pax header for what ustar cannot hold.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "../entry" import ArchiveError
+from "../stream" import ByteSink
+from "../writer" import EntryWriter
+from "header" import BLOCK, makeHeader, addPax
+
+define RECORD = 10240               // GNU tar pads an archive to this multiple
+define MOST_OCTAL_SIZE = 8589934591 // what eleven octal digits hold
+define MODE_LINK = 511
+
+/// Call `finish` after the last entry. Every file must get exactly the size it was begun with.
+export class TarWriter {
+    sink: ByteSink
+    written: u64
+    left: u64           // of the file that is open
+    padding: usize
+
+    fn init(self, sink: ByteSink) {
+        self.sink = sink
+        self.written = 0
+        self.left = 0
+        self.padding = 0
+    }
+
+    fn put(self, data: str) -> Result<bool, ArchiveError> {
+        self.written += data.len as u64
+        return self.sink.write(data)
+    }
+
+    fn zeros(self, n: usize) -> Result<bool, ArchiveError> {
+        local block = String(BLOCK, 0 as u8)
+        local rest: usize = n
+        while rest > 0 {
+            local take: usize = rest > BLOCK ? BLOCK : rest
+            self.put(block.asStr()[0..take])?
+            rest -= take
+        }
+        return Result.Ok(true)
+    }
+
+    fn header(self, name: *String, kind: u8, mode: u32, size: u64, mtime: i64, link: str) -> Result<bool, ArchiveError> {
+        if self.left > 0 || name.length() == 0 || name.contains("\0") { return Result.Err(ArchiveError.Corrupt) }
+        local full: str = name.asStr()
+        local short: str = full
+        local prefix: str = ""
+        local extended = String()
+        if full.len > 100 {
+            // ustar splits at a `/` into a prefix of up to 155 bytes and a name of up to 100.
+            local at: usize = 0
+            for i in 1..full.len - 1 {
+                if full[i] == b'/' && i <= 155 && full.len - i - 1 <= 100 { at = i }
+            }
+            if at > 0 {
+                prefix = full[0..at]
+                short = full[at + 1..full.len]
+            } else {
+                addPax(&extended, "path", full)
+                short = full[0..100]
+            }
+        }
+        local target: str = link
+        if link.len > 100 {
+            addPax(&extended, "linkpath", link)
+            target = link[0..100]
+        }
+        local fieldSize: u64 = size
+        if size > MOST_OCTAL_SIZE {
+            local digits = String()
+            local n: u64 = size
+            local reversed = String()
+            while n > 0 {
+                reversed.push(b'0' + (n % 10) as u8)
+                n /= 10
+            }
+            for i in 0..reversed.length() { digits.push(reversed.at(reversed.length() - 1 - i)) }
+            addPax(&extended, "size", digits.asStr())
+        }
+        if mtime < 0 { addPax(&extended, "mtime", "0") }
+        if extended.length() > 0 {
+            local head = makeHeader("././@PaxHeader", "", b'x', 420, extended.length() as u64, 0, "")
+            self.put(head.asStr())?
+            self.put(extended.asStr())?
+            self.zeros((BLOCK - extended.length() % BLOCK) % BLOCK)?
+        }
+        local head = makeHeader(short, prefix, kind, mode, fieldSize, mtime, target)
+        return self.put(head.asStr())
+    }
+
+    fn addHardlink(self, name: *String, target: *String, mtime: i64) -> Result<bool, ArchiveError> {
+        return self.header(name, b'1', MODE_LINK, 0, mtime, target.asStr())
+    }
+
+    /// A whole file from a String.
+    fn addFile(self, name: *String, data: *String, mode: u32, mtime: i64) -> Result<bool, ArchiveError> {
+        self.beginFile(name, data.length() as u64, mode, mtime)?
+        self.write(data.asStr())?
+        return self.endFile()
+    }
+
+    /// Writes the end mark and the padding to a whole record.
+    fn finish(self) -> Result<bool, ArchiveError> {
+        if self.left > 0 { return Result.Err(ArchiveError.Corrupt) }
+        self.zeros(2 * BLOCK)?
+        return self.zeros(((RECORD - self.written % RECORD) % RECORD) as usize)
+    }
+}
+
+impl EntryWriter for TarWriter {
+    fn addDir(self, name: *String, mode: u32, mtime: i64) -> Result<bool, ArchiveError> {
+        local dir = name.clone()
+        if !dir.endsWith("/") { dir.push(b'/') }
+        return self.header(&dir, b'5', mode, 0, mtime, "")
+    }
+
+    fn addSymlink(self, name: *String, target: *String, mtime: i64) -> Result<bool, ArchiveError> {
+        return self.header(name, b'2', MODE_LINK, 0, mtime, target.asStr())
+    }
+
+    fn beginFile(self, name: *String, size: u64, mode: u32, mtime: i64) -> Result<bool, ArchiveError> {
+        self.header(name, b'0', mode, size, mtime, "")?
+        self.left = size
+        self.padding = (BLOCK - (size % BLOCK) as usize) % BLOCK
+        return Result.Ok(true)
+    }
+
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        if data.len as u64 > self.left { return Result.Err(ArchiveError.Corrupt) }
+        self.left -= data.len as u64
+        return self.put(data)
+    }
+
+    fn endFile(self) -> Result<bool, ArchiveError> {
+        if self.left > 0 { return Result.Err(ArchiveError.Truncated) }
+        local n: usize = self.padding
+        self.padding = 0
+        return self.zeros(n)
+    }
+}

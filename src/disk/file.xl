@@ -1,0 +1,88 @@
+// The file calls that std has no function for: making a file only when nothing is there, moving in an open file and
+// telling a link from what it points at.
+from "std/str/string" import String
+
+#if os == "windows"
+from "std/encoding/utf16" import fromUtf8
+
+@library("kernel32") declare fn CreateFileW(path: *u16, access: u32, share: u32, security: *void, disposition: u32, flags: u32, template: i64) -> i64
+@library("kernel32") declare fn GetFileAttributesW(path: *u16) -> u32
+@library("kernel32") declare fn SetFilePointerEx(h: i64, distance: i64, newPosition: *i64, method: u32) -> i32
+
+define GENERIC_WRITE = 0x40000000
+define SHARE_ALL = 7
+define CREATE_NEW = 1
+define NORMAL_NOT_FOLLOWING = 0x200080      // FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT
+define ATTRIBUTE_REPARSE_POINT = 0x400
+define INVALID_ATTRIBUTES = 0xffffffff
+define WIDE = 520
+
+fn widen(path: *String, out: *u16) -> bool {
+    local n: usize = fromUtf8(path.ptr, path.length(), out, WIDE, true)
+    return n > 0 && n < WIDE - 1
+}
+
+/// Makes the file `path` and opens it for writing; negative when anything, a link included, is already there.
+export fn createNew(path: *String) -> i32 {
+    local wide: [u16; 520] = [0; 520]
+    if !widen(path, &wide[0]) { return -1 }
+    local h: i64 = CreateFileW(&wide[0], GENERIC_WRITE, SHARE_ALL, nil, CREATE_NEW, NORMAL_NOT_FOLLOWING, 0)
+    return h == -1 ? -1 : h as i32
+}
+
+/// True when `path` itself is a symbolic link, a junction or another reparse point.
+export fn isLink(path: *String) -> bool {
+    local wide: [u16; 520] = [0; 520]
+    if !widen(path, &wide[0]) { return false }
+    local attributes: u32 = GetFileAttributesW(&wide[0])
+    return attributes != INVALID_ATTRIBUTES && (attributes & ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Moves to `at` bytes from the start.
+export fn seek(fd: i32, at: u64) -> bool {
+    return SetFilePointerEx(fd as i64, at as i64, nil, 0) != 0
+}
+
+#else
+
+from "std/io/files" import isSymlink
+
+#if os == "macos"
+define OPEN_NEW = 0xa01          // O_WRONLY | O_CREAT | O_EXCL
+define CALL_OPEN = 5
+define CALL_LSEEK = 199
+#elif os == "linux" && arch == "x86_64"
+define OPEN_NEW = 193            // O_WRONLY | O_CREAT | O_EXCL
+define CALL_OPEN = 2
+define CALL_LSEEK = 8
+#elif os == "linux" && arch == "aarch64"
+define OPEN_NEW = 193
+define CALL_OPENAT = 56
+define CALL_LSEEK = 62
+#else
+#error("xl-archive: 64-bit Linux, macOS and Windows")
+#endif
+
+define CREATE_MODE = 384         // 0600 until the caller sets the mode
+
+/// Makes the file `path` and opens it for writing; negative when anything, a link included, is already there
+/// (open(2): O_CREAT with O_EXCL does not follow a symbolic link).
+export fn createNew(path: *String) -> i32 {
+#if os == "linux" && arch == "aarch64"
+    return syscall(CALL_OPENAT, -100, path.cstr(), OPEN_NEW, CREATE_MODE) as i32       // AT_FDCWD
+#else
+    return syscall(CALL_OPEN, path.cstr(), OPEN_NEW, CREATE_MODE) as i32
+#endif
+}
+
+/// True when `path` itself is a symbolic link.
+export fn isLink(path: *String) -> bool {
+    return isSymlink(path)
+}
+
+/// Moves to `at` bytes from the start.
+export fn seek(fd: i32, at: u64) -> bool {
+    return syscall(CALL_LSEEK, fd, at, 0) == at as i64
+}
+
+#endif

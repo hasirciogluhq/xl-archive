@@ -1,0 +1,292 @@
+// Extraction: what a hostile archive tries, and what a good one gets. docs/security.md names these tests.
+from "std/testing/assert" import assert
+from "std/str/string" import String, split
+from "std/collections/result" import Result
+from "std/collections/vec" import Vec
+from "std/io/files" import exists, isDir, makeDirAll, readLink, symlink, removeAll
+from "std/io/stat" import fsStat
+from "../../src/index" import TarWriter, ZipWriter, StringSink, GzipSink, ArchiveError, ExtractOptions, extractOptions,
+    Links, extractTar, extractTarGz, extractZip, extractTarFile, extractZipFile, createTar, createTarGz, createZip,
+    FileStream
+from "support" import scratch, under, noise
+
+/// A tar archive from a description: entries separated by `;`, each a file (which holds its name), `name>target` for a
+/// symbolic link or `name=target` for a hard link.
+fn tarOf(items: str) -> String {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = TarWriter(sink)
+    local parts = split(items, ";")
+    for part in parts {
+        local soft = split(part.asStr(), ">")
+        local hard = split(part.asStr(), "=")
+        if soft.length() == 2 {
+            writer.addSymlink(soft.get(0), soft.get(1), 0)
+        } else if hard.length() == 2 {
+            writer.addHardlink(hard.get(0), hard.get(1), 0)
+        } else {
+            writer.addFile(part, part, 420, 1700000000)
+        }
+    }
+    writer.finish()
+    return out
+}
+
+/// The same as a ZIP archive, which has no hard links.
+fn zipOf(items: str) -> String {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = ZipWriter(sink, 6)
+    local parts = split(items, ";")
+    for part in parts {
+        local soft = split(part.asStr(), ">")
+        if soft.length() == 2 {
+            writer.addSymlink(soft.get(0), soft.get(1), 0)
+        } else {
+            writer.addFile(part, part, 420, 1700000000)
+        }
+    }
+    writer.finish()
+    return out
+}
+
+fn extracts(items: str, dest: *String, options: ExtractOptions) -> Result<usize, ArchiveError> {
+    local tar = tarOf(items)
+    return extractTar(&tar, dest, options)
+}
+
+fn fails(items: str, dest: *String, want: ArchiveError) {
+    assert!(extracts(items, dest, extractOptions()).unwrapErr() == want)
+}
+
+fn text(path: *String) -> String {
+    local stream = FileStream()
+    if !stream.openRead(path) { return String("(none)") }
+    local out = String()
+    while stream.read(&out, 4096).unwrap() > 0 { }
+    return out
+}
+
+/// Both formats are refused with `want` and leave no file and no directory behind.
+fn refused(items: str, want: ArchiveError, links: Links) {
+    local root = scratch()
+    local dest = under(&root, "dest")
+    local options = extractOptions()
+    options.links = links
+    local tar = tarOf(items)
+    assert!(extractTar(&tar, &dest, options).unwrapErr() == want)
+    assert!(!exists(&dest))
+    local zip = zipOf(items)
+    assert!(extractZip(&zip, &dest, options).unwrapErr() == want)
+    assert!(!exists(&dest))
+    removeAll(&root)
+}
+
+@test fn namesThatLeaveTheDirectoryWriteNothing() {
+    for name in ["../evil", "/evil", "a/../../evil", "a\\..\\..\\evil", "C:/evil", "\\\\host\\share\\x", "d/CON",
+        "d/trailing.", "d/file:stream"] {
+        local items = String("good;")
+        items.append(*name)
+        refused(items.asStr(), ArchiveError.UnsafePath, Links.Make)
+    }
+}
+
+@test fn linksThatLeaveTheDirectoryWriteNothing() {
+    for target in ["..", "/etc/passwd", "../x", "x/../.."] {
+        local items = String("good;link>")
+        items.append(*target)
+        refused(items.asStr(), ArchiveError.UnsafeLink, Links.Make)
+    }
+    refused("good;link>good", ArchiveError.UnsafeLink, Links.Refuse)
+}
+
+@test fn hardLinksToOutsideFilesAreRefused() {
+    local root = scratch()
+    local dest = under(&root, "dest")
+    fails("good;link=../secret", &dest, ArchiveError.UnsafeLink)
+    assert!(!exists(&dest))
+    // A target that was in the directory before is not one of the archive's files.
+    assert!(extracts("old", &dest, extractOptions()).isOk())
+    fails("copy=old", &dest, ArchiveError.UnsafeLink)
+    removeAll(&root)
+}
+
+@test fn hardLinksBecomeCopies() {
+    local root = scratch()
+    assert!(extracts("d/one;d/two=d/one", &root, extractOptions()).unwrap() == 2)
+    local two = under(&root, "d/two")
+    assert!(text(&two).equals("d/one"))
+    removeAll(&root)
+}
+
+@test fn nothingIsWrittenThroughALinkOfTheArchive() {
+    local root = scratch()
+    fails("sub/x;l>sub;l/y", &root, ArchiveError.UnsafeLink)
+    // The other order: the link's place already holds a directory.
+    local other = under(&root, "other")
+    fails("m/y;m>sub", &other, ArchiveError.Exists)
+    removeAll(&root)
+}
+
+#if os != "windows"
+@test fn goodLinksAreMadeAndChainsStayInside() {
+    local root = scratch()
+    assert!(extracts("a/b/up>../../top;here>.;via>here/top;top", &root, extractOptions()).unwrap() == 1)
+    local up = under(&root, "a/b/up")
+    local via = under(&root, "via")
+    assert!(readLink(&up).equals("../../top") && text(&up).equals("top") && text(&via).equals("top"))
+    removeAll(&root)
+}
+
+@test fn linksThatWereThereAreNotFollowed() {
+    local root = scratch()
+    local outside = under(&root, "outside")
+    local dest = under(&root, "dest")
+    makeDirAll(&outside)
+    makeDirAll(&dest)
+    local dirLink = under(&dest, "d")
+    local absent = String("../outside")
+    assert!(symlink(&absent, &dirLink))
+    local fileLink = under(&dest, "f")
+    local target = String("../outside/f")
+    assert!(symlink(&target, &fileLink))
+    fails("d/x", &dest, ArchiveError.UnsafeLink)
+    fails("f", &dest, ArchiveError.UnsafeLink)
+    // With overwrite the link itself is replaced, not what it points at.
+    local options = extractOptions()
+    options.overwrite = true
+    assert!(extracts("f", &dest, options).isOk())
+    local escaped = under(&outside, "f")
+    local inner = under(&outside, "x")
+    assert!(!exists(&escaped) && !exists(&inner) && text(&fileLink).equals("f"))
+    removeAll(&root)
+}
+
+@test fn setuidSetgidStickyAndOthersWriteAreNotApplied() {
+    local root = scratch()
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = TarWriter(sink)
+    local name = String("tool")
+    local data = String("x")
+    writer.addFile(&name, &data, 0o7777, 1700000000)
+    local dir = String("dir")
+    writer.addDir(&dir, 0o7777, 1600000000)
+    writer.finish()
+    assert!(extractTar(&out, &root, extractOptions()).isOk())
+    local path = under(&root, "tool")
+    local made = fsStat(path.cstr())
+    assert!((made.mode & 0o7777) == 0o755 && made.mtimeSec == 1700000000)
+    local sub = under(&root, "dir")
+    local folder = fsStat(sub.cstr())
+    assert!((folder.mode & 0o7777) == 0o755 && folder.mtimeSec == 1600000000)
+    removeAll(&root)
+}
+#endif
+
+@test fn theSameNameTwiceIsRefused() {
+    local root = scratch()
+    fails("a;./a", &root, ArchiveError.Exists)
+    removeAll(&root)
+}
+
+#if os != "linux"
+@test fn namesThatDifferInCaseAreTheSameFile() {
+    local root = scratch()
+    fails("Readme;README", &root, ArchiveError.Exists)
+    removeAll(&root)
+}
+#endif
+
+@test fn existingFilesAreKeptUnlessAsked() {
+    local root = scratch()
+    assert!(extracts("a", &root, extractOptions()).isOk())
+    fails("a", &root, ArchiveError.Exists)
+    local options = extractOptions()
+    options.overwrite = true
+    assert!(extracts("a", &root, options).isOk())
+    removeAll(&root)
+}
+
+@test fn countAndSizeLimitsHoldBeforeAnythingIsWritten() {
+    local root = scratch()
+    local dest = under(&root, "dest")
+    local tar = tarOf("aaaa;bbbb;cccc")
+    local zip = zipOf("aaaa;bbbb;cccc")
+    local few = extractOptions()
+    few.maxEntries = 2
+    local small = extractOptions()
+    small.maxBytes = 11
+    for options in [few, small] {
+        assert!(extractTar(&tar, &dest, *options).unwrapErr() == ArchiveError.Limit)
+        assert!(extractZip(&zip, &dest, *options).unwrapErr() == ArchiveError.Limit)
+        assert!(!exists(&dest))
+    }
+    removeAll(&root)
+}
+
+@test fn bombsStopAtTheRatio() {
+    local zeros = String(80000000, 0 as u8)
+    local name = String("zeros")
+    local tgz = String()
+    local sink = StringSink(&tgz)
+    local gzip = GzipSink(sink, 9)
+    local tar = TarWriter(gzip)
+    tar.addFile(&name, &zeros, 420, 0)
+    tar.finish()
+    gzip.finish()
+    local zip = String()
+    local zipSink = StringSink(&zip)
+    local writer = ZipWriter(zipSink, 9)
+    writer.addFile(&name, &zeros, 420, 0)
+    writer.finish()
+    local root = scratch()
+    local dest = under(&root, "dest")
+    assert!(extractTarGz(&tgz, &dest, extractOptions()).unwrapErr() == ArchiveError.Limit)
+    assert!(extractZip(&zip, &dest, extractOptions()).unwrapErr() == ArchiveError.Limit)
+    assert!(!exists(&dest))
+    removeAll(&root)
+}
+
+fn put(path: *String, data: *String) {
+    local stream = FileStream()
+    assert!(stream.openWrite(path))
+    assert!(stream.write(data.asStr()).isOk())
+}
+
+@test fn aDirectoryComesBackThroughEveryFormat() {
+    local root = scratch()
+    local source = under(&root, "source")
+    local deep = under(&source, "a/b")
+    makeDirAll(&deep)
+    local big = noise(200000, 9)
+    local first = under(&source, "a/b/big")
+    put(&first, &big)
+    local empty = String()
+    local second = under(&source, "a/empty")
+    put(&second, &empty)
+    local tar = createTar(&source).unwrap()
+    local tgz = createTarGz(&source, 6).unwrap()
+    local zip = createZip(&source, 6).unwrap()
+    local tarFile = under(&root, "x.tar")
+    local tgzFile = under(&root, "x.tar.gz")
+    local zipFile = under(&root, "x.zip")
+    put(&tarFile, &tar)
+    put(&tgzFile, &tgz)
+    put(&zipFile, &zip)
+    local options = extractOptions()
+    for i in 0..6 {
+        local name = String("out")
+        name.push(b'0' + i as u8)
+        local dest = under(&root, name.asStr())
+        local done: Result<usize, ArchiveError> = i == 0 ? extractTar(&tar, &dest, options)
+            : i == 1 ? extractTarGz(&tgz, &dest, options) : i == 2 ? extractZip(&zip, &dest, options)
+            : i == 3 ? extractTarFile(&tarFile, &dest, options) : i == 4 ? extractTarFile(&tgzFile, &dest, options)
+            : extractZipFile(&zipFile, &dest, options)
+        assert!(done.unwrap() == 2)
+        local got = under(&dest, "a/b/big")
+        local none = under(&dest, "a/empty")
+        assert!(text(&got).equals(&big) && exists(&none) && text(&none).length() == 0)
+    }
+    removeAll(&root)
+}

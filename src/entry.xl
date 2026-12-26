@@ -1,0 +1,51 @@
+// What both formats say about an archive: the kinds and fields of an entry, and why an operation failed.
+from "std/str/string" import String
+
+/// What an entry is. `Other` is a device, a FIFO or a type this package does not know.
+export enum EntryKind: u8 {
+    File
+    Dir
+    Symlink
+    Hardlink
+    Other
+}
+
+export enum ArchiveError: u8 {
+    Truncated       // the archive ends inside a record or an entry
+    Corrupt         // a field, a signature or a compressed stream is wrong
+    Checksum        // data does not match its CRC-32 or size, or a header its checksum
+    Unsupported     // encryption, an unknown method, a sparse file, several disks
+    Limit           // more bytes, entries or expansion than the limits allow
+    UnsafePath      // a name would write outside the destination, or is not a safe name
+    UnsafeLink      // a link leaves the destination, or a write would go through one
+    Exists          // the file is already there, or the archive names it twice
+    Io              // a file or directory could not be read, written or made
+}
+
+/// One entry. Names use `/`; they are what the archive holds and are not checked until extraction.
+export class Entry {
+    name: String
+    linkName: String    // of a symbolic or hard link
+    kind: EntryKind
+    mode: u32           // permission bits (the low 12); 0 when the archive records none
+    size: u64           // of the data; 0 for anything but a file
+    mtime: i64          // seconds since 1970
+
+    fn init(self) {
+        self.kind = EntryKind.File
+        self.mode = 0
+        self.size = 0
+        self.mtime = 0
+    }
+
+    fn clone(self) -> Entry {
+        local copy = Entry()
+        copy.name = self.name.clone()
+        copy.linkName = self.linkName.clone()
+        copy.kind = self.kind
+        copy.mode = self.mode
+        copy.size = self.size
+        copy.mtime = self.mtime
+        return copy
+    }
+}

@@ -1,0 +1,76 @@
+// Putting a directory into an archive: names relative to it, a directory before what it holds, in name order.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/vec" import Vec
+from "std/io/files" import listDir, readLink, isDir
+from "std/io/stat" import fsStat, FILE_MODE_TYPE, FILE_MODE_DIR
+from "disk/file" import isLink
+from "entry" import ArchiveError
+from "stream" import FileStream
+from "writer" import EntryWriter
+
+define CHUNK = 65536
+define TYPE_REGULAR = 32768
+define MOST_DEPTH = 128
+
+/// Adds everything under the directory `root` to `writer`; `finish` is the caller's. Symbolic links are stored as
+/// links and not followed; devices, FIFOs and sockets are left out.
+export fn addTree(writer: EntryWriter, root: *String) -> Result<bool, ArchiveError> {
+    if !isDir(root) { return Result.Err(ArchiveError.Io) }
+    local under = String()
+    return addLevel(writer, root, &under, 0)
+}
+
+fn byName(a: *String, b: *String) -> i32 {
+    return a.compare(b.asStr())
+}
+
+fn addLevel(writer: EntryWriter, root: *String, under: *String, depth: usize) -> Result<bool, ArchiveError> {
+    if depth >= MOST_DEPTH { return Result.Err(ArchiveError.Limit) }
+    local directory = root.clone()
+    if under.length() > 0 {
+        directory.push(b'/')
+        directory.append(under)
+    }
+    local names = listDir(&directory)
+    names.sortBy(byName)
+    for name in names {
+        local relative = under.clone()
+        if relative.length() > 0 { relative.push(b'/') }
+        relative.append(name)
+        local full = root.clone()
+        full.push(b'/')
+        full.append(&relative)
+        if isLink(&full) {
+            local target = readLink(&full)
+            // A junction has no text to store.
+            if target.length() > 0 { writer.addSymlink(&relative, &target, 0)? }
+            continue
+        }
+        local status = fsStat(full.cstr())
+        if !status.ok { return Result.Err(ArchiveError.Io) }
+        local mode: u32 = status.mode & 4095
+        if (status.mode & FILE_MODE_TYPE) == FILE_MODE_DIR {
+            writer.addDir(&relative, mode, status.mtimeSec)?
+            addLevel(writer, root, &relative, depth + 1)?
+        } else if (status.mode & FILE_MODE_TYPE) == TYPE_REGULAR {
+            addFileFrom(writer, &full, &relative, status.size as u64, mode, status.mtimeSec)?
+        }
+    }
+    return Result.Ok(true)
+}
+
+/// A file whose size changes while it is read is an error.
+fn addFileFrom(writer: EntryWriter, full: *String, name: *String, size: u64, mode: u32,
+    mtime: i64) -> Result<bool, ArchiveError> {
+    local file = FileStream()
+    if !file.openRead(full) { return Result.Err(ArchiveError.Io) }
+    writer.beginFile(name, size, mode, mtime)?
+    local data = String()
+    while true {
+        data.clear()
+        if file.read(&data, CHUNK)? == 0 { break }
+        writer.write(data.asStr())?
+    }
+    return writer.endFile()
+}

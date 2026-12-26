@@ -1,0 +1,256 @@
+// Where archive bytes come from and go to: the interfaces and their forms over memory, files and gzip.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/option" import Option
+from "std/sys" import sysRead, sysWrite, sysClose, sysOpenRead, sysOpenWrite, sysFileSize
+from "github.com/hasirciogluhq/xl-compress" import Inflater, inflateSettings, Deflater, deflateSettings, Format, Flush,
+    Status, DecodeError, UNLIMITED
+from "disk/file" import seek
+from "entry" import ArchiveError
+
+define CHUNK = 65536
+define RATIO_FLOOR = 67108864       // 64 MiB: no expansion ratio is checked below this much output
+
+/// Bytes read in order. `read` appends at most `max` bytes to `out` and gives their count; 0 is the end.
+export interface ByteSource { fn read(self, out: *String, max: usize) -> Result<usize, ArchiveError> }
+
+/// Bytes read at any place. `readAt` appends exactly `n` bytes from `at`, or fails with `Truncated`.
+export interface RandomSource {
+    fn size(self) -> u64
+    fn readAt(self, at: u64, out: *String, n: usize) -> Result<bool, ArchiveError>
+}
+
+/// Bytes written in order.
+export interface ByteSink { fn write(self, data: str) -> Result<bool, ArchiveError> }
+
+/// Both kinds of source over a String that the caller keeps alive.
+export class MemorySource {
+    data: *String
+    at: usize
+
+    fn init(self, data: *String) {
+        self.data = data
+        self.at = 0
+    }
+}
+
+impl ByteSource for MemorySource {
+    fn read(self, out: *String, max: usize) -> Result<usize, ArchiveError> {
+        local n: usize = self.data.length() - self.at
+        if n > max { n = max }
+        out.append(self.data.asStr()[self.at..self.at + n])
+        self.at += n
+        return Result.Ok(n)
+    }
+}
+
+impl RandomSource for MemorySource {
+    fn size(self) -> u64 { return self.data.length() as u64 }
+
+    fn readAt(self, at: u64, out: *String, n: usize) -> Result<bool, ArchiveError> {
+        local size: u64 = self.data.length() as u64
+        if at > size || n as u64 > size - at { return Result.Err(ArchiveError.Truncated) }
+        out.append(self.data.asStr()[at as usize..at as usize + n])
+        return Result.Ok(true)
+    }
+}
+
+/// A sink that appends to a String the caller keeps alive.
+export class StringSink {
+    out: *String
+
+    fn init(self, out: *String) { self.out = out }
+}
+
+impl ByteSink for StringSink {
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        self.out.append(data)
+        return Result.Ok(true)
+    }
+}
+
+/// An open file, for reading or for writing. It closes itself.
+export class FileStream {
+    fd: i32         // negative: not open
+
+    fn init(self) { self.fd = -1 }
+
+    fn drop(self) { self.close() }
+
+    fn close(self) {
+        if self.fd >= 0 { sysClose(self.fd) }
+        self.fd = -1
+    }
+
+    fn openRead(self, path: *String) -> bool {
+        self.close()
+        self.fd = sysOpenRead(path.cstr())
+        return self.fd >= 0
+    }
+
+    /// Creates or truncates `path`.
+    fn openWrite(self, path: *String) -> bool {
+        self.close()
+        self.fd = sysOpenWrite(path.cstr(), false)
+        return self.fd >= 0
+    }
+}
+
+impl ByteSource for FileStream {
+    fn read(self, out: *String, max: usize) -> Result<usize, ArchiveError> {
+        local n: usize = max < CHUNK ? max : CHUNK
+        out.reserve(out.len + n)
+        local got: isize = sysRead(self.fd, (out.ptr as usize + out.len) as *u8, n)
+        if got < 0 { return Result.Err(ArchiveError.Io) }
+        out.len += got as usize
+        if out.cap > 0 { out.ptr[out.len] = 0 }
+        return Result.Ok(got as usize)
+    }
+}
+
+impl RandomSource for FileStream {
+    fn size(self) -> u64 {
+        local n: i64 = sysFileSize(self.fd)
+        return n < 0 ? 0 : n as u64
+    }
+
+    fn readAt(self, at: u64, out: *String, n: usize) -> Result<bool, ArchiveError> {
+        if !seek(self.fd, at) { return Result.Err(ArchiveError.Io) }
+        out.reserve(out.len + n)
+        local done: usize = 0
+        while done < n {
+            local got: isize = sysRead(self.fd, (out.ptr as usize + out.len) as *u8, n - done)
+            if got < 0 { return Result.Err(ArchiveError.Io) }
+            if got == 0 { return Result.Err(ArchiveError.Truncated) }
+            done += got as usize
+            out.len += got as usize
+        }
+        if out.cap > 0 { out.ptr[out.len] = 0 }
+        return Result.Ok(true)
+    }
+}
+
+impl ByteSink for FileStream {
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        local done: usize = 0
+        while done < data.len {
+            local n: isize = sysWrite(self.fd, &data.ptr[done], data.len - done)
+            if n <= 0 { return Result.Err(ArchiveError.Io) }
+            done += n as usize
+        }
+        return Result.Ok(true)
+    }
+}
+
+/// The error of the archive for an error of the decompressor.
+export fn fromDecode(error: DecodeError) -> ArchiveError {
+    switch error {
+        case DecodeError.Truncated { return ArchiveError.Truncated }
+        case DecodeError.Corrupt { return ArchiveError.Corrupt }
+        case DecodeError.Checksum { return ArchiveError.Checksum }
+        case DecodeError.Limit { return ArchiveError.Limit }
+        case DecodeError.Unsupported { return ArchiveError.Unsupported }
+    }
+}
+
+/// The bytes of a gzip stream, decompressed. It stops with `Limit` past `maxBytes` of output, or when the output is
+/// more than `maxRatio` times the input (checked from 64 MiB of output on).
+export class GzipSource {
+    inner: ByteSource
+    inflater: Inflater
+    input: String
+    used: usize         // of `input`
+    taken: u64          // compressed bytes read from `inner`
+    given: u64
+    maxRatio: u64
+    atEnd: bool         // `inner` has no more
+
+    fn init(self, inner: ByteSource, maxBytes: u64, maxRatio: u32) {
+        self.inner = inner
+        local settings = inflateSettings(Format.Gzip)
+        settings.limit = maxBytes > UNLIMITED as u64 ? UNLIMITED : maxBytes as usize
+        self.inflater = Inflater(settings)
+        self.used = 0
+        self.taken = 0
+        self.given = 0
+        self.maxRatio = maxRatio as u64
+        self.atEnd = false
+    }
+}
+
+impl ByteSource for GzipSource {
+    fn read(self, out: *String, max: usize) -> Result<usize, ArchiveError> {
+        if max == 0 { return Result.Ok(0) }
+        local before: usize = out.length()
+        while true {
+            if self.used == self.input.length() && !self.atEnd {
+                self.input.clear()
+                self.used = 0
+                local got = self.inner.read(&self.input, CHUNK)?
+                self.taken += got as u64
+                if got == 0 { self.atEnd = true }
+            }
+            local input: str = self.input.asStr()
+            switch self.inflater.read(input[self.used..input.len], out, max - (out.length() - before)) {
+                case Result.Err(e) { return Result.Err(fromDecode(e)) }
+                case Result.Ok(step) { self.used += step.used }
+            }
+            local made: usize = out.length() - before
+            self.given += made as u64
+            if self.maxRatio > 0 && self.given > RATIO_FLOOR && self.given / self.maxRatio > self.taken {
+                return Result.Err(ArchiveError.Limit)
+            }
+            if made > 0 { return Result.Ok(made) }
+            if self.used == self.input.length() && self.atEnd {
+                switch self.inflater.finish() {
+                    case Option.Some(e) { return Result.Err(fromDecode(e)) }
+                    case Option.None { return Result.Ok(0) }
+                }
+            }
+            // Bytes that start no member follow the last one: only the zero padding some tools add.
+            if self.used < self.input.length() && self.inflater.finish().isNone() {
+                if self.input.at(self.used) != 0x1f {
+                    for i in self.used..self.input.length() {
+                        if self.input.at(i) != 0 { return Result.Err(ArchiveError.Corrupt) }
+                    }
+                    self.used = self.input.length()
+                }
+            }
+        }
+        return Result.Ok(0)
+    }
+}
+
+/// Compresses what is written into a gzip stream on `inner`. `finish` ends the stream.
+export class GzipSink {
+    inner: ByteSink
+    deflater: Deflater
+    packed: String
+
+    fn init(self, inner: ByteSink, level: i32) {
+        self.inner = inner
+        self.deflater = Deflater(deflateSettings(Format.Gzip, level))
+    }
+
+    fn pump(self, data: str, flush: Flush) -> Result<bool, ArchiveError> {
+        local used: usize = 0
+        while true {
+            self.packed.clear()
+            local step = self.deflater.write(data[used..data.len], &self.packed, CHUNK, flush)
+            used += step.used
+            if self.packed.length() > 0 { self.inner.write(self.packed.asStr())? }
+            if step.status != Status.NeedOutput { return Result.Ok(true) }
+        }
+        return Result.Ok(true)
+    }
+
+    fn finish(self) -> Result<bool, ArchiveError> {
+        return self.pump("", Flush.Finish)
+    }
+}
+
+impl ByteSink for GzipSink {
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        return self.pump(data, Flush.None)
+    }
+}

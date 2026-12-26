@@ -1,0 +1,35 @@
+// What the tests share: a directory of their own, small archives and damaged data.
+from "std/str/string" import String
+from "std/random" import randomU64
+from "std/io/files" import makeDirAll, removeAll
+from "../../src/index" import TarWriter, ZipWriter, StringSink, EntryWriter
+
+/// An empty directory under `.xlang`, new in every call, so that runs side by side do not meet.
+export fn scratch() -> String {
+    local path = String(".xlang/test-tmp/")
+    local n: u64 = randomU64()
+    for i in 0..16 { path.push(b'a' + ((n >> (i * 4)) & 15) as u8) }
+    removeAll(&path)
+    makeDirAll(&path)
+    return path
+}
+
+export fn under(dir: *String, name: str) -> String {
+    local path = dir.clone()
+    path.push(b'/')
+    path.append(name)
+    return path
+}
+
+/// Seeded bytes (xorshift64): the same in every run.
+export fn noise(n: usize, seed: u64) -> String {
+    local state: u64 = seed
+    local out = String()
+    for i in 0..n {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        out.push((state & 0xff) as u8)
+    }
+    return out
+}

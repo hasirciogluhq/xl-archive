@@ -1,0 +1,13 @@
+// What both archive writers can do, so that one walk over a directory can fill either.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "entry" import ArchiveError
+
+/// Takes entries in order. A file is `beginFile`, its data with `write`, then `endFile`.
+export interface EntryWriter {
+    fn addDir(self, name: *String, mode: u32, mtime: i64) -> Result<bool, ArchiveError>
+    fn addSymlink(self, name: *String, target: *String, mtime: i64) -> Result<bool, ArchiveError>
+    fn beginFile(self, name: *String, size: u64, mode: u32, mtime: i64) -> Result<bool, ArchiveError>
+    fn write(self, data: str) -> Result<bool, ArchiveError>
+    fn endFile(self) -> Result<bool, ArchiveError>
+}

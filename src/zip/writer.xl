@@ -1,0 +1,297 @@
+// Writing a ZIP archive into a sink that cannot go back: a file whose data comes in pieces has its CRC-32 and sizes
+// in a data descriptor after it (APPNOTE 4.3.9). ZIP64 records are used only where a number does not fit.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/vec" import Vec
+from "std/encoding/endian" import putLe
+from "std/checksum" import crc32, crc32Update
+from "github.com/hasirciogluhq/xl-compress" import Deflater, deflateSettings, deflate, Format, Flush, Status
+from "../entry" import ArchiveError
+from "../stream" import ByteSink
+from "../writer" import EntryWriter
+from "fields" import SIG_LOCAL, SIG_DESCRIPTOR, SIG_CENTRAL, SIG_END, SIG_END64, SIG_LOCATOR64, END64_SIZE, FULL16,
+    FULL32, EXTRA_ZIP64, EXTRA_TIMES, FLAG_DESCRIPTOR, FLAG_UTF8, METHOD_DEFLATE, TYPE_FILE, TYPE_DIR, TYPE_LINK,
+    DOS_DIRECTORY, toDosTime
+
+define CHUNK = 65536
+define LARGE = 0xff000000      // a streamed file this large gets ZIP64 sizes: compression may grow it a little
+define VERSION = 20
+define VERSION64 = 45
+define MADE_BY = 0x032d        // Unix, version 4.5
+
+/// What the central directory needs of an entry that was written.
+class Written {
+    name: String
+    flags: u32
+    method: u32
+    date: u32
+    time: u32
+    mtime: i64
+    crc: u32
+    packed: u64
+    size: u64
+    offset: u64
+    attributes: u32
+    large: bool         // the local header said ZIP64
+
+    fn init(self) {
+        self.flags = 0
+        self.method = 0
+        self.date = 0
+        self.time = 0
+        self.mtime = 0
+        self.crc = 0
+        self.packed = 0
+        self.size = 0
+        self.offset = 0
+        self.attributes = 0
+        self.large = false
+    }
+}
+
+/// Call `finish` after the last entry. `level` is 0 (stored) to 9.
+export class ZipWriter {
+    sink: ByteSink
+    level: i32
+    offset: u64
+    entries: Vec<Written>
+    deflater: Deflater
+    packed: String
+    left: u64           // of the file that is open
+    open: bool
+
+    fn init(self, sink: ByteSink, level: i32) {
+        self.sink = sink
+        self.level = level
+        self.offset = 0
+        self.deflater = Deflater(deflateSettings(Format.Raw, level))
+        self.left = 0
+        self.open = false
+    }
+
+    fn put(self, data: str) -> Result<bool, ArchiveError> {
+        self.offset += data.len as u64
+        return self.sink.write(data)
+    }
+
+    fn start(self, name: *String, form: u32, mode: u32, mtime: i64) -> Result<Written, ArchiveError> {
+        if self.open || name.length() == 0 || name.length() > FULL16 || name.contains("\0") {
+            return Result.Err(ArchiveError.Corrupt)
+        }
+        local e = Written()
+        e.name = name.clone()
+        for c in name.asStr() {
+            if c >= 128 { e.flags = FLAG_UTF8 }
+        }
+        local (date, time) = toDosTime(mtime)
+        e.date = date
+        e.time = time
+        e.mtime = mtime
+        e.offset = self.offset
+        e.attributes = ((form | (mode & 4095)) << 16) | (form == TYPE_DIR ? DOS_DIRECTORY : 0)
+        return Result.Ok(e)
+    }
+
+    /// The extended timestamp, when the time fits its 32 bits.
+    fn times(self, out: *String, mtime: i64) {
+        if mtime < 0 || mtime > 0x7fffffff { return }
+        putLe(out, EXTRA_TIMES, 2)
+        putLe(out, 5, 2)
+        putLe(out, 1, 1)
+        putLe(out, mtime as u64, 4)
+    }
+
+    fn localHeader(self, e: *Written) -> Result<bool, ArchiveError> {
+        local extra = String()
+        local later: bool = (e.flags & FLAG_DESCRIPTOR) != 0
+        if e.large {
+            putLe(&extra, EXTRA_ZIP64, 2)
+            putLe(&extra, 16, 2)
+            putLe(&extra, later ? 0 : e.size, 8)
+            putLe(&extra, later ? 0 : e.packed, 8)
+        }
+        self.times(&extra, e.mtime)
+        local head = String()
+        putLe(&head, SIG_LOCAL, 4)
+        putLe(&head, e.large ? VERSION64 : VERSION, 2)
+        putLe(&head, e.flags as u64, 2)
+        putLe(&head, e.method as u64, 2)
+        putLe(&head, e.time as u64, 2)
+        putLe(&head, e.date as u64, 2)
+        putLe(&head, later ? 0 : e.crc as u64, 4)
+        putLe(&head, e.large ? FULL32 : later ? 0 : e.packed, 4)
+        putLe(&head, e.large ? FULL32 : later ? 0 : e.size, 4)
+        putLe(&head, e.name.length() as u64, 2)
+        putLe(&head, extra.length() as u64, 2)
+        head.append(&e.name)
+        head.append(&extra)
+        return self.put(head.asStr())
+    }
+
+    fn whole(self, e: Written, data: str) -> Result<bool, ArchiveError> {
+        e.large = e.size >= FULL32 || e.packed >= FULL32
+        self.localHeader(&e)?
+        self.put(data)?
+        self.entries.push(e)
+        return Result.Ok(true)
+    }
+
+    /// A whole file from a String: stored when compressing does not make it smaller.
+    fn addFile(self, name: *String, data: *String, mode: u32, mtime: i64) -> Result<bool, ArchiveError> {
+        local e = self.start(name, TYPE_FILE, mode, mtime)?
+        e.size = data.length() as u64
+        e.crc = crc32(data.ptr, data.length())
+        local packed = String()
+        if self.level > 0 { packed = deflate(data, self.level) }
+        if self.level > 0 && packed.length() < data.length() {
+            e.method = METHOD_DEFLATE
+            e.packed = packed.length() as u64
+            return self.whole(e, packed.asStr())
+        }
+        e.packed = e.size
+        return self.whole(e, data.asStr())
+    }
+
+    fn compressPiece(self, data: str, flush: Flush) -> Result<bool, ArchiveError> {
+        local e: *Written = self.entries.last()
+        local used: usize = 0
+        while true {
+            self.packed.clear()
+            local step = self.deflater.write(data[used..data.len], &self.packed, CHUNK, flush)
+            used += step.used
+            if self.packed.length() > 0 {
+                e.packed += self.packed.length() as u64
+                self.put(self.packed.asStr())?
+            }
+            if step.status != Status.NeedOutput { break }
+        }
+        return Result.Ok(true)
+    }
+
+    fn centralRecord(self, out: *String, e: *Written) {
+        local extra = String()
+        local sizes = String()
+        if e.size >= FULL32 { putLe(&sizes, e.size, 8) }
+        if e.packed >= FULL32 { putLe(&sizes, e.packed, 8) }
+        if e.offset >= FULL32 { putLe(&sizes, e.offset, 8) }
+        if sizes.length() > 0 {
+            putLe(&extra, EXTRA_ZIP64, 2)
+            putLe(&extra, sizes.length() as u64, 2)
+            extra.append(&sizes)
+        }
+        self.times(&extra, e.mtime)
+        putLe(out, SIG_CENTRAL, 4)
+        putLe(out, MADE_BY, 2)
+        putLe(out, sizes.length() > 0 || e.large ? VERSION64 : VERSION, 2)
+        putLe(out, e.flags as u64, 2)
+        putLe(out, e.method as u64, 2)
+        putLe(out, e.time as u64, 2)
+        putLe(out, e.date as u64, 2)
+        putLe(out, e.crc as u64, 4)
+        putLe(out, e.packed >= FULL32 ? FULL32 : e.packed, 4)
+        putLe(out, e.size >= FULL32 ? FULL32 : e.size, 4)
+        putLe(out, e.name.length() as u64, 2)
+        putLe(out, extra.length() as u64, 2)
+        putLe(out, 0, 2)         // comment
+        putLe(out, 0, 2)         // disk
+        putLe(out, 0, 2)         // internal attributes
+        putLe(out, e.attributes as u64, 4)
+        putLe(out, e.offset >= FULL32 ? FULL32 : e.offset, 4)
+        out.append(&e.name)
+        out.append(&extra)
+    }
+
+    /// Writes the central directory and the end records.
+    fn finish(self) -> Result<bool, ArchiveError> {
+        if self.open { return Result.Err(ArchiveError.Corrupt) }
+        local at: u64 = self.offset
+        local record = String()
+        for e in self.entries {
+            record.clear()
+            self.centralRecord(&record, e)
+            self.put(record.asStr())?
+        }
+        local length: u64 = self.offset - at
+        local count: u64 = self.entries.length() as u64
+        local end = String()
+        if count >= FULL16 || at >= FULL32 || length >= FULL32 {
+            local record64: u64 = self.offset
+            putLe(&end, SIG_END64, 4)
+            putLe(&end, END64_SIZE - 12, 8)
+            putLe(&end, MADE_BY, 2)
+            putLe(&end, VERSION64, 2)
+            putLe(&end, 0, 4)
+            putLe(&end, 0, 4)
+            putLe(&end, count, 8)
+            putLe(&end, count, 8)
+            putLe(&end, length, 8)
+            putLe(&end, at, 8)
+            putLe(&end, SIG_LOCATOR64, 4)
+            putLe(&end, 0, 4)
+            putLe(&end, record64, 8)
+            putLe(&end, 1, 4)
+        }
+        putLe(&end, SIG_END, 4)
+        putLe(&end, 0, 2)
+        putLe(&end, 0, 2)
+        putLe(&end, count >= FULL16 ? FULL16 : count, 2)
+        putLe(&end, count >= FULL16 ? FULL16 : count, 2)
+        putLe(&end, length >= FULL32 ? FULL32 : length, 4)
+        putLe(&end, at >= FULL32 ? FULL32 : at, 4)
+        putLe(&end, 0, 2)
+        return self.put(end.asStr())
+    }
+}
+
+impl EntryWriter for ZipWriter {
+    fn addDir(self, name: *String, mode: u32, mtime: i64) -> Result<bool, ArchiveError> {
+        local dir = name.clone()
+        if !dir.endsWith("/") { dir.push(b'/') }
+        local e = self.start(&dir, TYPE_DIR, mode, mtime)?
+        return self.whole(e, "")
+    }
+
+    fn addSymlink(self, name: *String, target: *String, mtime: i64) -> Result<bool, ArchiveError> {
+        local e = self.start(name, TYPE_LINK, 511, mtime)?
+        e.size = target.length() as u64
+        e.packed = e.size
+        e.crc = crc32(target.ptr, target.length())
+        return self.whole(e, target.asStr())
+    }
+
+    fn beginFile(self, name: *String, size: u64, mode: u32, mtime: i64) -> Result<bool, ArchiveError> {
+        local e = self.start(name, TYPE_FILE, mode, mtime)?
+        e.flags |= FLAG_DESCRIPTOR
+        e.method = METHOD_DEFLATE
+        e.large = size >= LARGE
+        self.localHeader(&e)?
+        self.entries.push(e)
+        self.deflater.reset()
+        self.left = size
+        self.open = true
+        return Result.Ok(true)
+    }
+
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        if !self.open || data.len as u64 > self.left { return Result.Err(ArchiveError.Corrupt) }
+        self.left -= data.len as u64
+        local e: *Written = self.entries.last()
+        e.crc = crc32Update(e.crc, data.ptr, data.len)
+        e.size += data.len as u64
+        return self.compressPiece(data, Flush.None)
+    }
+
+    fn endFile(self) -> Result<bool, ArchiveError> {
+        if !self.open { return Result.Err(ArchiveError.Corrupt) }
+        if self.left > 0 { return Result.Err(ArchiveError.Truncated) }
+        self.compressPiece("", Flush.Finish)?
+        self.open = false
+        local e: *Written = self.entries.last()
+        local tail = String()
+        putLe(&tail, SIG_DESCRIPTOR, 4)
+        putLe(&tail, e.crc as u64, 4)
+        putLe(&tail, e.packed, e.large ? 8 : 4)
+        putLe(&tail, e.size, e.large ? 8 : 4)
+        return self.put(tail.asStr())
+    }
+}

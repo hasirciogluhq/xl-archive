@@ -1,0 +1,141 @@
+// A program that uses the package as a user does; test/interop.py runs it against other tools.
+//
+//   interop extract ARCHIVE DIR        from the file
+//   interop memory ARCHIVE DIR         from a whole buffer
+//   interop create tar|tgz|zip DIR OUT into a buffer
+//   interop stream tar|tgz|zip DIR OUT into the file as it is made
+//   interop huge OUT                   a ZIP with a file of more than 4 GiB
+//   interop verify ZIP                 reads that back
+//
+// It exits 0, or 2 with the number of the error.
+from "std" import String, Result, println
+from "std/os/args" import fromArgv
+from "github.com/hasirciogluhq/xl-archive" import ArchiveError, FileStream, GzipSink, TarWriter, ZipWriter, addTree,
+    ZipReader, ByteSink, extract, extractFile, extractOptions, createTar, createTarGz, createZip
+
+define HUGE = 4294967299     // just past what 32 bits hold
+
+fn read(path: *String) -> Result<String, ArchiveError> {
+    local file = FileStream()
+    if !file.openRead(path) { return Result.Err(ArchiveError.Io) }
+    local out = String()
+    while file.read(&out, 65536)? > 0 { }
+    return Result.Ok(out)
+}
+
+fn buffered(form: *String, dir: *String, out: *String) -> Result<usize, ArchiveError> {
+    local data = String()
+    if form.equals("tar") {
+        data = createTar(dir)?
+    } else if form.equals("tgz") {
+        data = createTarGz(dir, 6)?
+    } else {
+        data = createZip(dir, 6)?
+    }
+    local file = FileStream()
+    if !file.openWrite(out) { return Result.Err(ArchiveError.Io) }
+    file.write(data.asStr())?
+    return Result.Ok(data.length())
+}
+
+fn streamed(form: *String, dir: *String, out: *String) -> Result<usize, ArchiveError> {
+    local file = FileStream()
+    if !file.openWrite(out) { return Result.Err(ArchiveError.Io) }
+    if form.equals("tar") {
+        local writer = TarWriter(file)
+        addTree(writer, dir)?
+        writer.finish()?
+    } else if form.equals("tgz") {
+        local gzip = GzipSink(file, 6)
+        local writer = TarWriter(gzip)
+        addTree(writer, dir)?
+        writer.finish()?
+        gzip.finish()?
+    } else {
+        local writer = ZipWriter(file, 6)
+        addTree(writer, dir)?
+        writer.finish()?
+    }
+    return Result.Ok(0)
+}
+
+/// Takes data and keeps only its length.
+class Count {
+    bytes: u64
+    fn init(self) { self.bytes = 0 }
+}
+
+impl ByteSink for Count {
+    fn write(self, data: str) -> Result<bool, ArchiveError> {
+        self.bytes += data.len as u64
+        return Result.Ok(true)
+    }
+}
+
+/// A file of `HUGE` zeros and one after it, streamed: the sizes of the first need ZIP64.
+fn huge(out: *String) -> Result<usize, ArchiveError> {
+    local file = FileStream()
+    if !file.openWrite(out) { return Result.Err(ArchiveError.Io) }
+    local writer = ZipWriter(file, 1)
+    local name = String("huge")
+    writer.beginFile(&name, HUGE, 420, 0)?
+    local zeros = String(1048576, 0 as u8)
+    local left: u64 = HUGE
+    while left > 0 {
+        local n: usize = left > zeros.length() as u64 ? zeros.length() : left as usize
+        writer.write(zeros.asStr()[0..n])?
+        left -= n as u64
+    }
+    writer.endFile()?
+    local after = String("after")
+    writer.addFile(&after, &after, 420, 0)?
+    writer.finish()?
+    return Result.Ok(2)
+}
+
+/// Reads every entry of the ZIP file, which checks its sizes and CRC-32.
+fn verify(path: *String) -> Result<usize, ArchiveError> {
+    local file = FileStream()
+    if !file.openRead(path) { return Result.Err(ArchiveError.Io) }
+    local reader = ZipReader(file)
+    reader.load(10)?
+    local count = Count()
+    for i in 0..reader.length() { reader.copyTo(i, count)? }
+    if count.bytes != HUGE + 5 { return Result.Err(ArchiveError.Corrupt) }
+    return Result.Ok(reader.length())
+}
+
+@entry fn main(argc: i32, raw: **u8) -> i32 {
+    local argv = fromArgv(argc, raw)
+    if argv.length() < 3 { return 64 }
+    local done: Result<usize, ArchiveError> = Result.Err(ArchiveError.Io)
+    if argv.get(1).equals("huge") {
+        done = huge(argv.get(2))
+    } else if argv.get(1).equals("verify") {
+        done = verify(argv.get(2))
+    } else if argv.length() < 4 {
+        return 64
+    } else if argv.get(1).equals("extract") {
+        done = extractFile(argv.get(2), argv.get(3), extractOptions())
+    } else if argv.get(1).equals("memory") {
+        switch read(argv.get(2)) {
+            case Result.Err(e) { done = Result.Err(e) }
+            case Result.Ok(data) { done = extract(&data, argv.get(3), extractOptions()) }
+        }
+    } else if argv.length() == 5 && argv.get(1).equals("create") {
+        done = buffered(argv.get(2), argv.get(3), argv.get(4))
+    } else if argv.length() == 5 && argv.get(1).equals("stream") {
+        done = streamed(argv.get(2), argv.get(3), argv.get(4))
+    } else {
+        return 64
+    }
+    switch done {
+        case Result.Ok(_) { return 0 }
+        case Result.Err(e) {
+            local message = String("error ")
+            message.push(b'0' + e as u8)
+            println(message.asStr())
+            return 2
+        }
+    }
+}

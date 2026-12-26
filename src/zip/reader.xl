@@ -1,0 +1,304 @@
+// Reading a ZIP archive: the central directory first, then each entry's data on demand, from a source that reads at
+// any place, so only the directory and one piece of an entry are held.
+//
+// The central directory is the authority. What would let another reader see a different archive is refused: a local
+// header with another name or method, entries that share bytes, a directory that does not end where the end record
+// begins, and offsets that do not count from the start of the data.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "std/collections/vec" import Vec
+from "std/encoding/endian" import readLe
+from "std/encoding/utf8" import utf8Valid
+from "std/checksum" import crc32Update
+from "github.com/hasirciogluhq/xl-compress" import Inflater, inflateSettings, Format, Status
+from "../entry" import Entry, EntryKind, ArchiveError
+from "../stream" import RandomSource, ByteSink, StringSink, fromDecode
+from "fields" import SIG_LOCAL, SIG_CENTRAL, SIG_END, SIG_END64, SIG_LOCATOR64, LOCAL_SIZE, CENTRAL_SIZE, END_SIZE,
+    END64_SIZE, LOCATOR64_SIZE, FULL16, FULL32, EXTRA_ZIP64, EXTRA_TIMES, FLAG_ENCRYPTED, FLAG_STRONG, FLAG_UTF8,
+    METHOD_STORED, METHOD_DEFLATE, HOST_UNIX, HOST_MACOS, TYPE_MASK, TYPE_FILE, TYPE_DIR, TYPE_LINK, fromDosTime,
+    fromCp437
+
+define CHUNK = 65536
+define MOST_DIRECTORY = 268435456       // 256 MiB of central directory
+define MOST_LINK = 4096
+define MOST_COMMENT = 65535
+
+/// An entry and where its data lies.
+export class ZipEntry {
+    entry: Entry
+    method: u32
+    flags: u32
+    crc: u32
+    packed: u64
+    header: u64         // offset of the local header
+    data: u64           // offset of the data
+
+    fn init(self) {
+        self.entry = Entry()
+        self.method = 0
+        self.flags = 0
+        self.crc = 0
+        self.packed = 0
+        self.header = 0
+        self.data = 0
+    }
+}
+
+/// The `n`-byte number at `at`, which the caller has made sure is there.
+fn number(s: *String, at: usize, n: usize) -> u64 {
+    return readLe(s, at, n).unwrapOr(0)
+}
+
+struct Span { start: u64, end: u64 }
+
+fn bySpanStart(a: *Span, b: *Span) -> i32 {
+    return a.start < b.start ? -1 : a.start > b.start ? 1 : 0
+}
+
+export class ZipReader {
+    source: RandomSource
+    items: Vec<ZipEntry>
+    directory: u64          // offset of the central directory
+
+    fn init(self, source: RandomSource) {
+        self.source = source
+        self.directory = 0
+    }
+
+    fn length(self) -> usize { return self.items.length() }
+
+    fn get(self, i: usize) -> *ZipEntry { return self.items.get(i) }
+
+    fn at(self, offset: u64, n: usize) -> Result<String, ArchiveError> {
+        local out = String()
+        self.source.readAt(offset, &out, n)?
+        return Result.Ok(out)
+    }
+
+    /// Reads the directory of at most `maxEntries` entries. To be called once, before any entry is used.
+    fn load(self, maxEntries: usize) -> Result<usize, ArchiveError> {
+        local size: u64 = self.source.size()
+        if size < END_SIZE { return Result.Err(ArchiveError.Truncated) }
+        local tail: usize = size > END_SIZE + MOST_COMMENT ? END_SIZE + MOST_COMMENT : size as usize
+        local end = self.at(size - tail as u64, tail)?
+        // The last end record whose comment reaches exactly to the end.
+        local found: usize = tail
+        for back in 0..tail - END_SIZE + 1 {
+            local i: usize = tail - END_SIZE - back
+            if number(&end, i, 4) == SIG_END && i + END_SIZE + number(&end, i + 20, 2) as usize == tail {
+                found = i
+                break
+            }
+        }
+        if found == tail { return Result.Err(ArchiveError.Truncated) }
+        local endAt: u64 = size - tail as u64 + found as u64
+        local disk: u64 = number(&end, found + 4, 2)
+        local directoryDisk: u64 = number(&end, found + 6, 2)
+        local here: u64 = number(&end, found + 8, 2)
+        local count: u64 = number(&end, found + 10, 2)
+        local length: u64 = number(&end, found + 12, 4)
+        local offset: u64 = number(&end, found + 16, 4)
+        local after: u64 = endAt
+        // A field of all ones stands for the ZIP64 record, when there is one: 65535 entries fit without it.
+        local locator = String()
+        if (count == FULL16 || length == FULL32 || offset == FULL32 || disk == FULL16) && endAt >= LOCATOR64_SIZE {
+            locator = self.at(endAt - LOCATOR64_SIZE, LOCATOR64_SIZE)?
+        }
+        if locator.length() == LOCATOR64_SIZE && number(&locator, 0, 4) == SIG_LOCATOR64 {
+            local recordAt: u64 = number(&locator, 8, 8)
+            local record = self.at(recordAt, END64_SIZE)?
+            if number(&record, 0, 4) != SIG_END64 { return Result.Err(ArchiveError.Corrupt) }
+            disk = number(&record, 16, 4)
+            directoryDisk = number(&record, 20, 4)
+            here = number(&record, 24, 8)
+            count = number(&record, 32, 8)
+            length = number(&record, 40, 8)
+            offset = number(&record, 48, 8)
+            after = recordAt
+        }
+        if disk != 0 || directoryDisk != 0 || here != count { return Result.Err(ArchiveError.Unsupported) }
+        if count > maxEntries as u64 || length > MOST_DIRECTORY { return Result.Err(ArchiveError.Limit) }
+        if offset > after || after - offset != length || count * CENTRAL_SIZE > length {
+            return Result.Err(ArchiveError.Corrupt)
+        }
+        self.directory = offset
+        local directory = self.at(offset, length as usize)?
+        local pos: usize = 0
+        local spans = Vec<Span>()
+        for i in 0..count {
+            pos = self.record(&directory, pos)?
+            local item: *ZipEntry = self.items.last()
+            spans.push(Span { start: item.header, end: item.data + item.packed })
+        }
+        if pos != directory.length() { return Result.Err(ArchiveError.Corrupt) }
+        // Entries that share data make a small archive unpack to a huge one (CVE-2019-13232, CVE-2024-0450).
+        spans.sortBy(bySpanStart)
+        for i in 1..spans.length() {
+            if spans.get(i).start < spans.get(i - 1).end { return Result.Err(ArchiveError.Corrupt) }
+        }
+        for item in self.items {
+            if item.entry.kind == EntryKind.Symlink { self.readTarget(item)? }
+        }
+        return Result.Ok(self.items.length())
+    }
+
+    /// One record of the central directory at `pos`, checked against its local header. Gives the next position.
+    fn record(self, directory: *String, pos: usize) -> Result<usize, ArchiveError> {
+        if pos + CENTRAL_SIZE > directory.length() || number(directory, pos, 4) != SIG_CENTRAL {
+            return Result.Err(ArchiveError.Corrupt)
+        }
+        local made: u64 = number(directory, pos + 4, 2)
+        local item = ZipEntry()
+        item.flags = number(directory, pos + 8, 2) as u32
+        item.method = number(directory, pos + 10, 2) as u32
+        item.entry.mtime = fromDosTime(number(directory, pos + 14, 2) as u32, number(directory, pos + 12, 2) as u32)
+        item.crc = number(directory, pos + 16, 4) as u32
+        item.packed = number(directory, pos + 20, 4)
+        item.entry.size = number(directory, pos + 24, 4)
+        local nameLength: usize = number(directory, pos + 28, 2) as usize
+        local extraLength: usize = number(directory, pos + 30, 2) as usize
+        local commentLength: usize = number(directory, pos + 32, 2) as usize
+        local attributes: u32 = number(directory, pos + 38, 4) as u32
+        item.header = number(directory, pos + 42, 4)
+        local next: usize = pos + CENTRAL_SIZE + nameLength + extraLength + commentLength
+        if next > directory.length() { return Result.Err(ArchiveError.Corrupt) }
+        local name = directory.slice(pos + CENTRAL_SIZE, nameLength)
+        self.extras(directory, pos + CENTRAL_SIZE + nameLength, extraLength, &item)?
+
+        local unix: bool = (made >> 8) == HOST_UNIX || (made >> 8) == HOST_MACOS
+        local mode: u32 = unix ? attributes >> 16 : 0
+        item.entry.mode = mode & 4095
+        local form: u32 = mode & TYPE_MASK
+        if form == TYPE_LINK {
+            item.entry.kind = EntryKind.Symlink
+        } else if name.endsWith("/") || form == TYPE_DIR {
+            item.entry.kind = EntryKind.Dir
+        } else if form == 0 || form == TYPE_FILE {
+            item.entry.kind = EntryKind.File
+        } else {
+            item.entry.kind = EntryKind.Other
+        }
+
+        if item.header + LOCAL_SIZE > self.directory { return Result.Err(ArchiveError.Corrupt) }
+        local local_ = self.at(item.header, LOCAL_SIZE)?
+        if number(&local_, 0, 4) != SIG_LOCAL || number(&local_, 26, 2) != nameLength as u64 {
+            return Result.Err(ArchiveError.Corrupt)
+        }
+        if number(&local_, 8, 2) != item.method as u64 { return Result.Err(ArchiveError.Corrupt) }
+        local localName = self.at(item.header + LOCAL_SIZE, nameLength)?
+        if !localName.equals(&name) { return Result.Err(ArchiveError.Corrupt) }
+        item.data = item.header + LOCAL_SIZE + nameLength as u64 + number(&local_, 28, 2)
+        if item.data > self.directory || item.packed > self.directory - item.data {
+            return Result.Err(ArchiveError.Truncated)
+        }
+        item.entry.name = (item.flags & FLAG_UTF8) != 0 || utf8Valid(&name) ? name : fromCp437(&name)
+        self.items.push(item)
+        return Result.Ok(next)
+    }
+
+    /// The ZIP64 sizes, which stand only for the fields that are all ones, and the UTC time.
+    fn extras(self, s: *String, at: usize, n: usize, item: *ZipEntry) -> Result<bool, ArchiveError> {
+        local p: usize = at
+        while p + 4 <= at + n {
+            local id: u64 = number(s, p, 2)
+            local length: usize = number(s, p + 2, 2) as usize
+            p += 4
+            if length > at + n - p { return Result.Err(ArchiveError.Corrupt) }
+            if id == EXTRA_ZIP64 {
+                local q: usize = p
+                for slot in [&item.entry.size, &item.packed, &item.header] {
+                    if **slot != FULL32 { continue }
+                    if q + 8 > p + length { return Result.Err(ArchiveError.Corrupt) }
+                    **slot = number(s, q, 8)
+                    q += 8
+                }
+            } else if id == EXTRA_TIMES && length >= 5 && (s.at(p) & 1) != 0 {
+                item.entry.mtime = number(s, p + 1, 4) as i64
+            }
+            p += length
+        }
+        return Result.Ok(true)
+    }
+
+    fn readTarget(self, item: *ZipEntry) -> Result<bool, ArchiveError> {
+        if item.entry.size > MOST_LINK { return Result.Err(ArchiveError.Limit) }
+        local target = String()
+        local sink = StringSink(&target)
+        self.decode(item, sink)?
+        item.entry.linkName = target
+        item.entry.size = 0
+        item.packed = 0
+        return Result.Ok(true)
+    }
+
+    /// Gives the data of entry `i` to `sink`, checked against its size and CRC-32. The size of the directory bounds
+    /// the output, so a stream that expands past it stops there.
+    fn copyTo(self, i: usize, sink: ByteSink) -> Result<bool, ArchiveError> {
+        local item: *ZipEntry = self.items.get(i)
+        if item.entry.kind != EntryKind.File { return Result.Ok(true) }
+        return self.decode(item, sink)
+    }
+
+    fn decode(self, item: *ZipEntry, sink: ByteSink) -> Result<bool, ArchiveError> {
+        if (item.flags & (FLAG_ENCRYPTED | FLAG_STRONG)) != 0 { return Result.Err(ArchiveError.Unsupported) }
+        if item.method != METHOD_STORED && item.method != METHOD_DEFLATE { return Result.Err(ArchiveError.Unsupported) }
+        local deflated: bool = item.method == METHOD_DEFLATE
+        if !deflated && item.packed != item.entry.size { return Result.Err(ArchiveError.Corrupt) }
+        local settings = inflateSettings(Format.Raw)
+        settings.limit = item.entry.size as usize
+        local inflater = Inflater(settings)
+        local input = String()
+        local output = String()
+        local crc: u32 = 0
+        local given: u64 = 0
+        local taken: u64 = 0
+        local done: bool = !deflated && item.packed == 0
+        while !done {
+            local left: u64 = item.packed - taken
+            local n: usize = left > CHUNK ? CHUNK : left as usize
+            input.clear()
+            self.source.readAt(item.data + taken, &input, n)?
+            taken += n as u64
+            if !deflated {
+                crc = crc32Update(crc, input.ptr, input.len)
+                given += n as u64
+                sink.write(input.asStr())?
+                done = taken == item.packed
+                continue
+            }
+            local used: usize = 0
+            while true {
+                output.clear()
+                local status: Status = Status.NeedInput
+                switch inflater.read(input.asStr()[used..input.len], &output, CHUNK) {
+                    case Result.Err(e) { return Result.Err(fromDecode(e)) }
+                    case Result.Ok(step) {
+                        used += step.used
+                        status = step.status
+                    }
+                }
+                crc = crc32Update(crc, output.ptr, output.len)
+                given += output.len as u64
+                if output.len > 0 { sink.write(output.asStr())? }
+                if status == Status.Done {
+                    if used != input.len || taken != item.packed { return Result.Err(ArchiveError.Corrupt) }
+                    done = true
+                    break
+                }
+                if status == Status.NeedInput { break }
+            }
+            if !done && taken == item.packed { return Result.Err(ArchiveError.Truncated) }
+        }
+        if given != item.entry.size || crc != item.crc { return Result.Err(ArchiveError.Checksum) }
+        return Result.Ok(true)
+    }
+
+    /// The data of entry `i`, when it is at most `limit` bytes.
+    fn contents(self, i: usize, limit: usize) -> Result<String, ArchiveError> {
+        if self.items.get(i).entry.size > limit as u64 { return Result.Err(ArchiveError.Limit) }
+        local out = String()
+        local sink = StringSink(&out)
+        self.copyTo(i, sink)?
+        return Result.Ok(out)
+    }
+}

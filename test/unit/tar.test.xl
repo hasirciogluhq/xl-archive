@@ -1,0 +1,212 @@
+// The tar reader against what the writer makes, against headers of other writers, and against broken input.
+from "std/testing/assert" import assert
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "../../src/index" import TarReader, TarWriter, MemorySource, StringSink, GzipSource, GzipSink, ArchiveError,
+    EntryKind, Entry
+from "../../src/tar/header" import makeHeader, addPax, BLOCK
+from "support" import noise
+
+/// Reads all of `archive` and gives one line per entry, `kind name size link`, or `!` and the error.
+fn listed(archive: *String) -> Result<String, ArchiveError> {
+    local source = MemorySource(archive)
+    local reader = TarReader(source)
+    local out = String()
+    while true {
+        switch reader.next()? {
+            case Option.None { break }
+            case Option.Some(entry) {
+                out.append(&entry.name)
+                out.push(b'|')
+                out.append(&entry.linkName)
+                out.push(b';')
+                reader.contents(1048576)?
+            }
+        }
+    }
+    return Result.Ok(out)
+}
+
+fn sample() -> String {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = TarWriter(sink)
+    local dir = String("d")
+    writer.addDir(&dir, 493, 1700000000)
+    local name = String("d/file")
+    local data = noise(1500, 3)
+    writer.addFile(&name, &data, 420, 1700000000)
+    local link = String("d/link")
+    local target = String("file")
+    writer.addSymlink(&link, &target, 0)
+    local hard = String("d/hard")
+    writer.addHardlink(&hard, &name, 0)
+    assert!(writer.finish().isOk())
+    return out
+}
+
+@test fn whatIsWrittenIsRead() {
+    local archive = sample()
+    assert!(archive.length() % 10240 == 0)
+    local source = MemorySource(&archive)
+    local reader = TarReader(source)
+    local dir: *Entry = reader.next().unwrap().unwrap()
+    assert!(dir.kind == EntryKind.Dir && dir.name.equals("d/") && dir.mode == 493 && dir.mtime == 1700000000)
+    local file: *Entry = reader.next().unwrap().unwrap()
+    assert!(file.kind == EntryKind.File && file.name.equals("d/file") && file.size == 1500 && file.mode == 420)
+    local data = reader.contents(1500).unwrap()
+    local want = noise(1500, 3)
+    assert!(data.equals(&want))
+    local link: *Entry = reader.next().unwrap().unwrap()
+    assert!(link.kind == EntryKind.Symlink && link.linkName.equals("file"))
+    local hard: *Entry = reader.next().unwrap().unwrap()
+    assert!(hard.kind == EntryKind.Hardlink && hard.linkName.equals("d/file"))
+    assert!(reader.next().unwrap().isNone() && reader.next().unwrap().isNone())
+}
+
+@test fn longNamesUseThePrefixOrPax() {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = TarWriter(sink)
+    local split = String(150, b'p')
+    split.push(b'/')
+    local tail = String(90, b'n')
+    split.append(&tail)
+    local long = String(300, b'x')
+    local empty = String()
+    writer.addFile(&split, &empty, 420, 0)
+    writer.addFile(&long, &empty, 420, 0)
+    writer.addSymlink(&tail, &long, 0)
+    writer.finish()
+    local source = MemorySource(&out)
+    local reader = TarReader(source)
+    assert!(reader.next().unwrap().unwrap().name.equals(&split))
+    assert!(reader.next().unwrap().unwrap().name.equals(&long))
+    assert!(reader.next().unwrap().unwrap().linkName.equals(&long))
+}
+
+/// Past 8 GiB the size does not fit the octal field; only the headers are written here.
+@test fn aSizePastTheOctalFieldGoesIntoPax() {
+    local out = String()
+    local sink = StringSink(&out)
+    local writer = TarWriter(sink)
+    local name = String("huge")
+    assert!(writer.beginFile(&name, 8589934593, 420, 0).isOk())
+    local source = MemorySource(&out)
+    local reader = TarReader(source)
+    assert!(reader.next().unwrap().unwrap().size == 8589934593)
+    assert!(out.length() == 3 * BLOCK)
+}
+
+fn block(data: str) -> String {
+    local out = String(data)
+    while out.length() % BLOCK != 0 { out.push(0 as u8) }
+    return out
+}
+
+fn longRecord(archive: *String, kind: u8, text: str) {
+    local head = makeHeader("././@LongLink", "", kind, 0, text.len as u64 + 1, 0, "")
+    archive.append(&head)
+    local body = block(text)
+    archive.append(&body)
+}
+
+@test fn gnuLongNamesAreRead() {
+    local archive = String()
+    longRecord(&archive, b'L', "a/long/name")
+    longRecord(&archive, b'K', "a/long/target")
+    local head = makeHeader("cut", "", b'2', 511, 0, 0, "cut")
+    archive.append(&head)
+    local end = String(2 * BLOCK, 0 as u8)
+    archive.append(&end)
+    assert!(listed(&archive).unwrap().equals("a/long/name|a/long/target;"))
+}
+
+/// A pax size must move the reader over the data, or data would be taken for headers (CVE-2025-62518).
+@test fn thePaxSizeDecidesWhereTheNextEntryIs() {
+    local records = String()
+    addPax(&records, "size", "1024")
+    local head = makeHeader("x", "", b'x', 420, records.length() as u64, 0, "")
+    local archive = head.clone()
+    local body = block(records.asStr())
+    archive.append(&body)
+    local file = makeHeader("outer", "", b'0', 420, 0, 0, "")
+    archive.append(&file)
+    local inner = makeHeader("smuggled", "", b'0', 420, 0, 0, "")
+    archive.append(&inner)
+    local rest = String(BLOCK, 0 as u8)
+    archive.append(&rest)
+    local after = makeHeader("after", "", b'0', 420, 0, 0, "")
+    archive.append(&after)
+    local end = String(2 * BLOCK, 0 as u8)
+    archive.append(&end)
+    assert!(listed(&archive).unwrap().equals("outer|;after|;"))
+}
+
+@test fn sparseEntriesAndHugeExtensionHeadersAreRefused() {
+    local sparse = makeHeader("s", "", b'S', 420, 0, 0, "")
+    assert!(listed(&sparse).unwrapErr() == ArchiveError.Unsupported)
+    local huge = makeHeader("x", "", b'x', 420, 1048577, 0, "")
+    assert!(listed(&huge).unwrapErr() == ArchiveError.Limit)
+}
+
+@test fn everyCutBeforeTheEndMarkIsTruncated() {
+    local archive = sample()
+    // The end mark is the first zero block: the header and data of the four entries come before it.
+    local marked: usize = 7 * BLOCK + BLOCK
+    for n in 0..marked {
+        local cut = archive.slice(0, n)
+        assert!(listed(&cut).unwrapErr() == ArchiveError.Truncated)
+    }
+}
+
+@test fn aChangedHeaderFailsItsChecksum() {
+    local archive = sample()
+    archive.ptr[BLOCK] = b'e'
+    assert!(listed(&archive).unwrapErr() == ArchiveError.Checksum)
+}
+
+@test fn damagedAndRandomInputNeverPanics() {
+    local archive = sample()
+    for seed in 1..300 {
+        local bad = archive.clone()
+        local where = noise(16, seed as u64)
+        for i in 0 as usize..4 {
+            local at: usize = (where.at(i * 3) as usize * 256 + where.at(i * 3 + 1) as usize) % 4096
+            bad.ptr[at] = where.at(i * 3 + 2)
+        }
+        listed(&bad)
+        local random = noise(2048, seed as u64)
+        assert!(listed(&random).isErr())
+    }
+}
+
+@test fn gzipRunsOnBothSides() {
+    local out = String()
+    local sink = StringSink(&out)
+    local gzip = GzipSink(sink, 6)
+    local writer = TarWriter(gzip)
+    local name = String("f")
+    local data = String(100000, b'z')
+    writer.addFile(&name, &data, 420, 0)
+    writer.finish()
+    assert!(gzip.finish().isOk())
+    assert!(out.length() < 2000)
+    local source = MemorySource(&out)
+    local plain = GzipSource(source, 1048576, 0)
+    local reader = TarReader(plain)
+    assert!(reader.next().unwrap().unwrap().size == 100000)
+    assert!(reader.contents(100000).unwrap().equals(&data))
+    assert!(reader.next().unwrap().isNone())
+
+    local again = MemorySource(&out)
+    local bounded = GzipSource(again, 4096, 0)
+    local limited = TarReader(bounded)
+    local failed: bool = false
+    switch limited.next() {
+        case Result.Err(e) { failed = e == ArchiveError.Limit }
+        case Result.Ok(_) { failed = limited.contents(100000).unwrapErr() == ArchiveError.Limit }
+    }
+    assert!(failed)
+}
