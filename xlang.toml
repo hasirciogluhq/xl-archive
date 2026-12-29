@@ -4,4 +4,4 @@ description = "tar and zip archives: streaming readers and writers, and extracti
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-compress" = "v0.1.0"
+"github.com/hasirciogluhq/xl-compress" = "v0.1.1"
