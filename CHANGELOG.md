@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/hasirciogluhq/xl-archive/compare/v0.1.0...v0.1.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use xl-compress v0.1.1 ([#2](https://github.com/hasirciogluhq/xl-archive/issues/2)) ([cb8fa39](https://github.com/hasirciogluhq/xl-archive/commit/cb8fa39f7f650b48b79546c268d5ee960ff94127))
+
 ## 0.1.0 (2026-12-26)
 
 
